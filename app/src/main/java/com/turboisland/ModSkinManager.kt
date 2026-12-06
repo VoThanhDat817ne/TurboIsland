@@ -56,27 +56,38 @@ object ModSkinManager {
     fun isAovInstalled(ctx: Context): Boolean =
         runCatching { ctx.packageManager.getPackageInfo(AOV_PKG, 0) }.isSuccess
 
-    fun isShizukuRunning(): Boolean =
-        runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+    fun refreshShizukuBinder(ctx: Context? = null) {
+        if (runCatching { Shizuku.pingBinder() }.getOrDefault(false)) return
+        if (ctx != null) {
+            runCatching {
+                rikka.shizuku.ShizukuProvider.requestBinderForNonProviderProcess(ctx.applicationContext)
+            }
+        }
+    }
 
-    fun hasShizukuPermission(): Boolean =
-        isShizukuRunning() && runCatching {
+    fun isShizukuRunning(ctx: Context? = null): Boolean {
+        refreshShizukuBinder(ctx)
+        return runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+    }
+
+    fun hasShizukuPermission(ctx: Context? = null): Boolean =
+        isShizukuRunning(ctx) && runCatching {
             Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
 
-    fun ensureShizukuBound() {
-        if (!hasShizukuPermission()) return
+    fun ensureShizukuBound(ctx: Context? = null) {
+        if (!hasShizukuPermission(ctx)) return
         if (shellService?.asBinder()?.pingBinder() == true) return
         runCatching {
             Shizuku.bindUserService(userServiceArgs, serviceConnection)
         }
     }
 
-    fun requestShizukuPermission(requestCode: Int): Boolean {
-        if (!isShizukuRunning()) return false
+    fun requestShizukuPermission(ctx: Context, requestCode: Int): Boolean {
+        if (!isShizukuRunning(ctx)) return false
         return runCatching {
             if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                ensureShizukuBound()
+                ensureShizukuBound(ctx)
                 true
             } else {
                 Shizuku.requestPermission(requestCode)
@@ -97,8 +108,8 @@ object ModSkinManager {
     }
 
     fun detectAccessMode(ctx: Context): AccessMode {
-        if (hasShizukuPermission()) {
-            ensureShizukuBound()
+        if (hasShizukuPermission(ctx)) {
+            ensureShizukuBound(ctx)
             return AccessMode.SHIZUKU
         }
         if (hasValidSaf(ctx)) return AccessMode.SAF

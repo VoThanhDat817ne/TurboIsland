@@ -82,10 +82,19 @@ class MainActivity : AppCompatActivity() {
     private var cachedOnlineSkins: List<OnlineSkinItem> = emptyList()
     private var isModBusy = false
 
+    private val shizukuBinderListener = Shizuku.OnBinderReceivedListener {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                ModSkinManager.ensureShizukuBound(this)
+                updateModAccessStatus()
+            }
+        }
+    }
+
     private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode == REQ_SHIZUKU) {
             if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                ModSkinManager.ensureShizukuBound()
+                ModSkinManager.ensureShizukuBound(this)
                 Toast.makeText(this, "Đã kết nối Shizuku thành công!", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, "Bạn chưa cấp quyền Shizuku", Toast.LENGTH_SHORT).show()
@@ -139,7 +148,10 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
 
-        runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermListener) }
+        runCatching {
+            Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
+            Shizuku.addRequestPermissionResultListener(shizukuPermListener)
+        }
         IslandBus.onStateChanged = { runOnUiThread { updateToggleUi() } }
         IslandBus.onOpenTabRequested = { tab -> runOnUiThread { switchTab(tab) } }
 
@@ -168,7 +180,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        runCatching { Shizuku.removeRequestPermissionResultListener(shizukuPermListener) }
+        runCatching {
+            Shizuku.removeBinderReceivedListener(shizukuBinderListener)
+            Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
+        }
         IslandBus.onStateChanged = null
         IslandBus.onOpenTabRequested = null
     }
@@ -191,7 +206,7 @@ class MainActivity : AppCompatActivity() {
         }
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(TextView(this).apply {
-            text = "TurboIsland v3"
+            text = "TurboIsland v3.1"
             textSize = 23f
             setTextColor(Color.WHITE)
             setTypeface(null, Typeface.BOLD)
@@ -567,10 +582,10 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(4), 0, dp(8))
         }
         modShizukuBtn = chipBtn("Kết nối Shizuku") {
-            if (!ModSkinManager.isShizukuRunning()) {
-                Toast.makeText(this, "Hãy mở app Shizuku và bấm Khởi động trước", Toast.LENGTH_LONG).show()
+            if (!ModSkinManager.isShizukuRunning(this)) {
+                Toast.makeText(this, "Chưa nhận tín hiệu Shizuku — hãy mở Shizuku kiểm tra dịch vụ đang chạy", Toast.LENGTH_LONG).show()
             } else {
-                val ok = ModSkinManager.requestShizukuPermission(REQ_SHIZUKU)
+                val ok = ModSkinManager.requestShizukuPermission(this, REQ_SHIZUKU)
                 if (ok) {
                     Toast.makeText(this, "Shizuku đã sẵn sàng!", Toast.LENGTH_SHORT).show()
                 }
@@ -703,7 +718,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateModAccessStatus() {
         val aovInstalled = ModSkinManager.isAovInstalled(this)
         val mode = ModSkinManager.detectAccessMode(this)
-        val shizukuRunning = ModSkinManager.isShizukuRunning()
+        val shizukuRunning = ModSkinManager.isShizukuRunning(this)
 
         val gameLine = if (aovInstalled) {
             "• Game Liên Quân: Đã cài đặt (com.garena.game.kgvn)"
