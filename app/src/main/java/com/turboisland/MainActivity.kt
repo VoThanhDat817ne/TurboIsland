@@ -154,6 +154,7 @@ class MainActivity : AppCompatActivity() {
         }
         IslandBus.onStateChanged = { runOnUiThread { updateToggleUi() } }
         IslandBus.onOpenTabRequested = { tab -> runOnUiThread { switchTab(tab) } }
+        IslandBus.onShizukuChanged = { runOnUiThread { if (!isFinishing && !isDestroyed) updateModAccessStatus() } }
 
         val initTab = intent?.getIntExtra(EXTRA_OPEN_TAB, 0) ?: 0
         switchTab(initTab)
@@ -186,6 +187,7 @@ class MainActivity : AppCompatActivity() {
         }
         IslandBus.onStateChanged = null
         IslandBus.onOpenTabRequested = null
+        IslandBus.onShizukuChanged = null
     }
 
     private fun buildUi(): View {
@@ -206,7 +208,7 @@ class MainActivity : AppCompatActivity() {
         }
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(TextView(this).apply {
-            text = "TurboIsland v3.1"
+            text = "TurboIsland v3.2"
             textSize = 23f
             setTextColor(Color.WHITE)
             setTypeface(null, Typeface.BOLD)

@@ -1,5 +1,6 @@
 package com.turboisland;
 
 interface IModShellService {
-    String execCommand(String cmd);
+    void destroy() = 16777114;
+    String execCommand(String cmd) = 1;
 }

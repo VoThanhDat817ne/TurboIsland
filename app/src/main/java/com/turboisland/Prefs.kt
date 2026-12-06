@@ -35,6 +35,7 @@ object IslandBus {
     var onNotificationPosted: ((IslandNotifEvent) -> Unit)? = null
     var onAutoClickStateChanged: ((Boolean) -> Unit)? = null
     var onOpenTabRequested: ((Int) -> Unit)? = null
+    var onShizukuChanged: (() -> Unit)? = null
 }
 
 data class FeatureSpec(val key: String, val title: String, val desc: String, val defaultOn: Boolean = true)

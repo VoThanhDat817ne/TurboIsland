@@ -10,6 +10,7 @@ import androidx.documentfile.provider.DocumentFile
 import org.json.JSONArray
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuProvider
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -45,11 +46,13 @@ object ModSkinManager {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             if (binder != null && binder.pingBinder()) {
                 shellService = IModShellService.Stub.asInterface(binder)
+                IslandBus.onShizukuChanged?.invoke()
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             shellService = null
+            IslandBus.onShizukuChanged?.invoke()
         }
     }
 
@@ -60,7 +63,7 @@ object ModSkinManager {
         if (runCatching { Shizuku.pingBinder() }.getOrDefault(false)) return
         if (ctx != null) {
             runCatching {
-                rikka.shizuku.ShizukuProvider.requestBinderForNonProviderProcess(ctx.applicationContext)
+                ShizukuProvider.requestBinderForNonProviderProcess(ctx.applicationContext)
             }
         }
     }
@@ -75,9 +78,11 @@ object ModSkinManager {
             Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
 
+    fun isShellBound(): Boolean = shellService?.asBinder()?.pingBinder() == true
+
     fun ensureShizukuBound(ctx: Context? = null) {
         if (!hasShizukuPermission(ctx)) return
-        if (shellService?.asBinder()?.pingBinder() == true) return
+        if (isShellBound()) return
         runCatching {
             Shizuku.bindUserService(userServiceArgs, serviceConnection)
         }
@@ -115,6 +120,14 @@ object ModSkinManager {
         if (hasValidSaf(ctx)) return AccessMode.SAF
         return AccessMode.NONE
     }
+
+    // Use external app-specific dirs (/storage/emulated/0/Android/data/com.turboisland/...)
+    // so BOTH TurboIsland AND Shizuku ADB shell (uid=2000) have full read/write access!
+    private fun getStageBaseDir(ctx: Context): File =
+        ctx.externalCacheDir ?: ctx.cacheDir
+
+    private fun getBackupBaseDir(ctx: Context): File =
+        File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "mod_backups")
 
     fun fetchOnlineCatalog(urlStr: String): Result<List<OnlineSkinItem>> = runCatching {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -159,7 +172,7 @@ object ModSkinManager {
         onProgress: (String) -> Unit
     ): Result<InstalledModRecord> = runCatching {
         onProgress("Đang tải gói ${item.name}...")
-        val tempZip = File(ctx.cacheDir, "dl_${UUID.randomUUID()}.zip")
+        val tempZip = File(getStageBaseDir(ctx), "dl_${UUID.randomUUID()}.zip")
         try {
             val conn = (URL(item.zipUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15000
@@ -217,8 +230,8 @@ object ModSkinManager {
         }
 
         val modId = "mod_${System.currentTimeMillis()}"
-        val stageDir = File(ctx.cacheDir, "stage_$modId").apply { mkdirs() }
-        val backupDir = File(ctx.filesDir, "mod_backups/$modId").apply { mkdirs() }
+        val stageDir = File(getStageBaseDir(ctx), "stage_$modId").apply { mkdirs() }
+        val backupDir = File(getBackupBaseDir(ctx), modId).apply { mkdirs() }
 
         try {
             onProgress("Đang giải nén gói skin...")
@@ -236,26 +249,29 @@ object ModSkinManager {
             val entries = mutableListOf<ModFileEntry>()
 
             if (mode == AccessMode.SHIZUKU) {
-                val svc = waitForShizukuService()
-                    ?: error("Không kết nối được Shizuku Service. Hãy mở app Shizuku kiểm tra.")
+                val svc = waitForShizukuService(ctx)
+                    ?: error("Không kết nối được Shizuku Shell Service. Hãy mở Shizuku kiểm tra.")
 
                 allFiles.forEachIndexed { idx, localFile ->
                     val relPath = localFile.relativeTo(payloadRoot).invariantSeparatorsPath
-                    if (idx % 5 == 0 || idx == allFiles.lastIndex) {
+                    if (idx % 4 == 0 || idx == allFiles.lastIndex) {
                         onProgress("Backup & chép file (${idx + 1}/${allFiles.size})...")
                     }
                     val targetPath = "$GAME_FILES_ROOT/$relPath"
-                    val backupFile = File(backupDir, relPath).apply { parentFile?.mkdirs() }
-
-                    val checkRes = svc.execCommand("[ -f ${q(targetPath)} ] && echo YES || echo NO")
-                    val existed = checkRes.startsWith("OK:YES")
-
-                    if (existed && relPath !in alreadyTrackedPaths) {
-                        val bRes = svc.execCommand("cp -f ${q(targetPath)} ${q(backupFile.absolutePath)}")
-                        if (!bRes.startsWith("OK:")) error("Lỗi backup file gốc: $bRes")
-                    }
-
+                    val backupFile = File(backupDir, relPath)
                     val targetParent = targetPath.substringBeforeLast('/')
+
+                    val needBackup = relPath !in alreadyTrackedPaths
+                    val checkAndBackupCmd = if (needBackup) {
+                        val bParent = backupFile.parentFile?.absolutePath ?: backupDir.absolutePath
+                        "if [ -f ${q(targetPath)} ]; then mkdir -p ${q(bParent)} && cp -f ${q(targetPath)} ${q(backupFile.absolutePath)} && echo YES; else echo NO; fi"
+                    } else {
+                        "[ -f ${q(targetPath)} ] && echo YES || echo NO"
+                    }
+                    val bRes = svc.execCommand(checkAndBackupCmd)
+                    if (!bRes.startsWith("OK:")) error("Lỗi backup file gốc: $bRes")
+                    val existed = bRes.removePrefix("OK:").trim() == "YES"
+
                     val cpRes = svc.execCommand(
                         "mkdir -p ${q(targetParent)} && cp -f ${q(localFile.absolutePath)} ${q(targetPath)}"
                     )
@@ -322,12 +338,14 @@ object ModSkinManager {
             error("Cần bật Shizuku hoặc SAF để khôi phục file gốc")
         }
 
-        val backupDir = File(ctx.filesDir, "mod_backups/${mod.id}")
+        val extBackupDir = File(getBackupBaseDir(ctx), mod.id)
+        val legacyBackupDir = File(ctx.filesDir, "mod_backups/${mod.id}")
+        val backupDir = if (extBackupDir.exists()) extBackupDir else legacyBackupDir
 
         if (mode == AccessMode.SHIZUKU) {
-            val svc = waitForShizukuService() ?: error("Chưa kết nối được Shizuku")
+            val svc = waitForShizukuService(ctx) ?: error("Chưa kết nối được Shizuku")
             mod.files.forEachIndexed { idx, entry ->
-                if (idx % 5 == 0 || idx == mod.files.lastIndex) {
+                if (idx % 4 == 0 || idx == mod.files.lastIndex) {
                     onProgress("Đang khôi phục (${idx + 1}/${mod.files.size})...")
                 }
                 val targetPath = "$GAME_FILES_ROOT/${entry.relPath}"
@@ -395,12 +413,12 @@ object ModSkinManager {
 
     private fun resolveFilesPayloadRoot(stageDir: File): File {
         val filesFolder = stageDir.walkTopDown()
-            .maxDepth(3)
+            .maxDepth(6)
             .firstOrNull { it.isDirectory && it.name.equals("files", ignoreCase = true) }
         if (filesFolder != null) return filesFolder
 
         var cur = stageDir
-        val knownGameRoots = setOf("resources", "extra", "sound", "prefabcharacters", "assetbundle")
+        val knownGameRoots = setOf("resources", "extra", "sound", "prefabcharacters", "assetbundle", "cdn", "splash")
         while (true) {
             val children = cur.listFiles()?.filter { !it.name.startsWith("__MACOSX") }.orEmpty()
             if (children.size == 1 && children[0].isDirectory) {
@@ -414,9 +432,9 @@ object ModSkinManager {
         return cur
     }
 
-    private fun waitForShizukuService(): IModShellService? {
-        ensureShizukuBound()
-        repeat(20) {
+    private fun waitForShizukuService(ctx: Context): IModShellService? {
+        ensureShizukuBound(ctx)
+        repeat(25) {
             val svc = shellService
             if (svc != null && svc.asBinder().pingBinder()) return svc
             Thread.sleep(100)
