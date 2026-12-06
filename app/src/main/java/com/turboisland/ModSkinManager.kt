@@ -27,10 +27,14 @@ object ModSkinManager {
     private val VERSION_DIR_REGEX = Regex("^\\d+\\.\\d+(?:\\.\\d+)*$")
 
     enum class AccessMode {
+        ROOT,
         SHIZUKU,
         SAF,
         NONE
     }
+
+    @Volatile
+    private var rootCached: Boolean? = null
 
     @Volatile
     private var shellService: IModShellService? = null
@@ -59,6 +63,45 @@ object ModSkinManager {
 
     fun isAovInstalled(ctx: Context): Boolean =
         runCatching { ctx.packageManager.getPackageInfo(AOV_PKG, 0) }.isSuccess
+
+    fun isRootAvailable(forceRecheck: Boolean = false): Boolean {
+        if (!forceRecheck && rootCached != null) return rootCached!!
+        val ok = runCatching {
+            val proc = ProcessBuilder("su", "-c", "id")
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().use { it.readText() }
+            val code = proc.waitFor()
+            code == 0 && out.contains("uid=0")
+        }.getOrDefault(false)
+        rootCached = ok
+        return ok
+    }
+
+    private fun execRootCommand(cmd: String): String {
+        return try {
+            val proc = ProcessBuilder("su", "-c", cmd)
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().use { it.readText() }.trim()
+            val code = proc.waitFor()
+            if (code == 0) "OK:$out" else "ERR($code):$out"
+        } catch (e: Exception) {
+            "ERR:${e.message}"
+        }
+    }
+
+    private fun execPrivileged(ctx: Context, mode: AccessMode, cmd: String): String {
+        return when (mode) {
+            AccessMode.ROOT -> execRootCommand(cmd)
+            AccessMode.SHIZUKU -> {
+                val svc = waitForShizukuService(ctx) ?: return "ERR:Không kết nối được Shizuku"
+                svc.execCommand(cmd)
+            }
+            else -> "ERR:Không có quyền Shell"
+        }
+    }
+
 
     fun refreshShizukuBinder(ctx: Context? = null) {
         if (runCatching { Shizuku.pingBinder() }.getOrDefault(false)) return
@@ -112,6 +155,7 @@ object ModSkinManager {
     }
 
     fun detectAccessMode(ctx: Context): AccessMode {
+        if (isRootAvailable()) return AccessMode.ROOT
         if (hasShizukuPermission(ctx)) {
             ensureShizukuBound(ctx)
             return AccessMode.SHIZUKU
@@ -137,15 +181,15 @@ object ModSkinManager {
         val mode = detectAccessMode(ctx)
         val candidates = mutableListOf<String>()
 
-        if (mode == AccessMode.SHIZUKU) {
-            val svc = waitForShizukuService(ctx) ?: return null
-            val res = svc.execCommand("ls -1 ${q("$GAME_FILES_ROOT/Resources")} 2>/dev/null")
+        if (mode == AccessMode.ROOT || mode == AccessMode.SHIZUKU) {
+            val res = execPrivileged(ctx, mode, "ls -1 ${q("$GAME_FILES_ROOT/Resources")} 2>/dev/null")
             if (res.startsWith("OK:")) {
                 res.removePrefix("OK:").lineSequence()
                     .map { it.trim() }
                     .filter { VERSION_DIR_REGEX.matches(it) }
                     .forEach { ver ->
-                        val hasHs = svc.execCommand(
+                        val hasHs = execPrivileged(
+                            ctx, mode,
                             "[ -f ${q("$GAME_FILES_ROOT/Resources/$ver/Databin/Client/Actor/heroSkin.bytes")} ] && echo Y || echo N"
                         )
                         if (hasHs.startsWith("OK:Y")) candidates.add(ver)
@@ -170,10 +214,10 @@ object ModSkinManager {
     }
 
     fun findGameFileByName(ctx: Context, relDir: String, pattern: String): String? {
-        if (detectAccessMode(ctx) != AccessMode.SHIZUKU) return null
-        val svc = waitForShizukuService(ctx) ?: return null
+        val mode = detectAccessMode(ctx)
+        if (mode != AccessMode.ROOT && mode != AccessMode.SHIZUKU) return null
         val fullDir = "$GAME_FILES_ROOT/$relDir"
-        val res = svc.execCommand("find ${q(fullDir)} -maxdepth 3 -iname ${q(pattern)} 2>/dev/null | head -n 1")
+        val res = execPrivileged(ctx, mode, "find ${q(fullDir)} -maxdepth 3 -iname ${q(pattern)} 2>/dev/null | head -n 1")
         if (!res.startsWith("OK:")) return null
         val found = res.removePrefix("OK:").trim()
         if (found.isEmpty() || !found.startsWith(GAME_FILES_ROOT)) return null
@@ -182,12 +226,14 @@ object ModSkinManager {
 
     fun readGameFileBytes(ctx: Context, relPath: String): ByteArray? {
         val mode = detectAccessMode(ctx)
-        if (mode == AccessMode.SHIZUKU) {
-            val svc = waitForShizukuService(ctx) ?: return null
+        if (mode == AccessMode.ROOT || mode == AccessMode.SHIZUKU) {
             val targetPath = "$GAME_FILES_ROOT/$relPath"
             val tmp = File(getStageBaseDir(ctx), "rd_${UUID.randomUUID()}.bin")
             return try {
-                val res = svc.execCommand("if [ -f ${q(targetPath)} ]; then cp -f ${q(targetPath)} ${q(tmp.absolutePath)} && echo OK; else echo MISS; fi")
+                val res = execPrivileged(
+                    ctx, mode,
+                    "if [ -f ${q(targetPath)} ]; then cp -f ${q(targetPath)} ${q(tmp.absolutePath)} && chmod 666 ${q(tmp.absolutePath)} 2>/dev/null; echo OK; else echo MISS; fi"
+                )
                 if (res.startsWith("OK:OK") && tmp.exists()) tmp.readBytes() else null
             } finally {
                 tmp.delete()
@@ -219,8 +265,7 @@ object ModSkinManager {
         val origFile = File(getOriginalsDir(ctx), relPath)
         val alreadyBackedUp = origFile.exists()
 
-        if (mode == AccessMode.SHIZUKU) {
-            val svc = waitForShizukuService(ctx) ?: error("Không kết nối được Shizuku")
+        if (mode == AccessMode.ROOT || mode == AccessMode.SHIZUKU) {
             val targetPath = "$GAME_FILES_ROOT/$relPath"
             val targetParent = targetPath.substringBeforeLast('/')
 
@@ -228,8 +273,9 @@ object ModSkinManager {
                 true
             } else {
                 val bParent = origFile.parentFile?.absolutePath ?: getOriginalsDir(ctx).absolutePath
-                val bRes = svc.execCommand(
-                    "if [ -f ${q(targetPath)} ]; then mkdir -p ${q(bParent)} && cp -f ${q(targetPath)} ${q(origFile.absolutePath)} && echo YES; else echo NO; fi"
+                val bRes = execPrivileged(
+                    ctx, mode,
+                    "if [ -f ${q(targetPath)} ]; then mkdir -p ${q(bParent)} && cp -f ${q(targetPath)} ${q(origFile.absolutePath)} && chmod 666 ${q(origFile.absolutePath)} 2>/dev/null; echo YES; else echo NO; fi"
                 )
                 if (!bRes.startsWith("OK:")) error("Lỗi backup gốc $relPath: $bRes")
                 bRes.removePrefix("OK:").trim() == "YES"
@@ -238,7 +284,10 @@ object ModSkinManager {
             val tmp = File(getStageBaseDir(ctx), "wr_${UUID.randomUUID()}.bin")
             try {
                 tmp.writeBytes(newBytes)
-                val cpRes = svc.execCommand("mkdir -p ${q(targetParent)} && cp -f ${q(tmp.absolutePath)} ${q(targetPath)}")
+                val cpRes = execPrivileged(
+                    ctx, mode,
+                    "mkdir -p ${q(targetParent)} && cp -f ${q(tmp.absolutePath)} ${q(targetPath)} && chmod 644 ${q(targetPath)} 2>/dev/null || true"
+                )
                 if (!cpRes.startsWith("OK:")) error("Lỗi ghi file $relPath: $cpRes")
             } finally {
                 tmp.delete()
@@ -486,14 +535,13 @@ object ModSkinManager {
         existedBefore: Boolean,
         backupFile: File?
     ) {
-        if (mode == AccessMode.SHIZUKU) {
-            val svc = waitForShizukuService(ctx) ?: error("Chưa kết nối được Shizuku")
+        if (mode == AccessMode.ROOT || mode == AccessMode.SHIZUKU) {
             val targetPath = "$GAME_FILES_ROOT/$relPath"
             if (existedBefore && backupFile != null && backupFile.exists()) {
-                val res = svc.execCommand("cp -f ${q(backupFile.absolutePath)} ${q(targetPath)}")
+                val res = execPrivileged(ctx, mode, "cp -f ${q(backupFile.absolutePath)} ${q(targetPath)} && chmod 644 ${q(targetPath)} 2>/dev/null || true")
                 if (!res.startsWith("OK:")) error("Lỗi khôi phục file gốc: $res")
             } else if (!existedBefore) {
-                svc.execCommand("rm -f ${q(targetPath)}")
+                execPrivileged(ctx, mode, "rm -f ${q(targetPath)}")
             }
         } else {
             val safFilesDir = resolveSafGameFilesDir(ctx) ?: error("Không truy cập được thư mục files qua SAF")

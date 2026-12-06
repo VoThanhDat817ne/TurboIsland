@@ -72,6 +72,7 @@ class MainActivity : AppCompatActivity() {
 
     // Mod Skin tab views
     private lateinit var modAccessStatusText: TextView
+    private lateinit var modRootBtn: TextView
     private lateinit var modShizukuBtn: TextView
     private lateinit var modSafBtn: TextView
     private lateinit var modProgressBanner: TextView
@@ -225,7 +226,7 @@ class MainActivity : AppCompatActivity() {
         }
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(TextView(this).apply {
-            text = "TurboIsland v4.0"
+            text = "TurboIsland v4.1"
             textSize = 23f
             setTextColor(Color.WHITE)
             setTypeface(null, Typeface.BOLD)
@@ -599,6 +600,20 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(2), 0, dp(8))
         }
+        modRootBtn = chipBtn("Root (su)") {
+            Thread {
+                val ok = ModSkinManager.isRootAvailable(forceRecheck = true)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    Toast.makeText(
+                        this,
+                        if (ok) "Đã nhận quyền Root (su) — vượt khóa 700/760!" else "Chưa có quyền Root (Hãy bật Root trong Virtual Master)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    updateModAccessStatus()
+                }
+            }.start()
+        }
         modShizukuBtn = chipBtn("Shizuku") {
             if (!ModSkinManager.isShizukuRunning(this)) {
                 Toast.makeText(this, "Chưa nhận tín hiệu Shizuku — hãy mở app Shizuku kiểm tra", Toast.LENGTH_LONG).show()
@@ -608,9 +623,10 @@ class MainActivity : AppCompatActivity() {
                 updateModAccessStatus()
             }
         }
-        modSafBtn = chipBtn("SAF Dự phòng") { openSafForAov() }
-        btnRow.addView(modShizukuBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        btnRow.addView(modSafBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+        modSafBtn = chipBtn("SAF") { openSafForAov() }
+        btnRow.addView(modRootBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        btnRow.addView(modShizukuBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(2); marginEnd = dp(2) })
+        btnRow.addView(modSafBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.8f).apply { marginStart = dp(4) })
         accessCard.addView(btnRow)
         parent.addView(accessCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 12))
 
@@ -1020,15 +1036,17 @@ class MainActivity : AppCompatActivity() {
 
         val gameLine = if (aovInstalled) "• Liên Quân: Đã cài đặt" else "• Liên Quân: Chưa thấy trên máy"
         val modeLine = when (mode) {
+            ModSkinManager.AccessMode.ROOT -> "• Root (su): Đã sẵn sàng (Vượt khóa 700/760)"
             ModSkinManager.AccessMode.SHIZUKU -> "• Shizuku: Đã kết nối sẵn sàng"
             ModSkinManager.AccessMode.SAF -> "• SAF: Đã cấp quyền Android/data"
             ModSkinManager.AccessMode.NONE -> if (shizukuRunning) {
-                "• Shizuku đang chạy — bấm 'Shizuku' để cấp"
+                "• Shizuku đang chạy — bấm 'Shizuku' hoặc bật Root"
             } else {
-                "• Chưa kết nối (Bật Shizuku hoặc chọn SAF)"
+                "• Chưa kết nối (Bấm 'Root (su)' trong Virtual Master)"
             }
         }
         modAccessStatusText.text = "$gameLine\n$modeLine"
+        styleSelectChip(modRootBtn, mode == ModSkinManager.AccessMode.ROOT, "#00E5A0")
         styleSelectChip(modShizukuBtn, mode == ModSkinManager.AccessMode.SHIZUKU, "#00E5A0")
         styleSelectChip(modSafBtn, ModSkinManager.hasValidSaf(this), "#38BDF8")
     }
