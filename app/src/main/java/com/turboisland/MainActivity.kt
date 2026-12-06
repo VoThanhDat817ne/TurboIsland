@@ -719,8 +719,7 @@ class MainActivity : AppCompatActivity() {
                 "• Quyền truy cập: Chưa cấp (Bật Shizuku hoặc chọn SAF)"
             }
         }
-        modAccessStatusText.text = "$gameLine
-$modeLine"
+        modAccessStatusText.text = "$gameLine\n$modeLine"
         styleSelectChip(modShizukuBtn, mode == ModSkinManager.AccessMode.SHIZUKU, "#00E5A0")
         styleSelectChip(modSafBtn, ModSkinManager.hasValidSaf(this), "#38BDF8")
     }
