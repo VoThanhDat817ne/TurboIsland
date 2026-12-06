@@ -21,6 +21,8 @@
         tools:ignore="QueryAllPackagesPermission" />
 
     <queries>
+        <package android:name="com.garena.game.kgvn" />
+        <package android:name="moe.shizuku.privileged.api" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -32,7 +34,8 @@
         android:icon="@drawable/ic_app_logo"
         android:label="TurboIsland"
         android:supportsRtl="true"
-        android:theme="@style/Theme.TurboIsland">
+        android:theme="@style/Theme.TurboIsland"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"

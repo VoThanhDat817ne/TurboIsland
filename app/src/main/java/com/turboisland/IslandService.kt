@@ -84,6 +84,7 @@ class IslandService : Service() {
     private lateinit var countdownRow: LinearLayout
 
     // Dynamic chips
+    private var modSkinChip: TextView? = null
     private var autoClickChip: TextView? = null
     private var antiAfkChip: TextView? = null
     private var blackoutChip: TextView? = null
@@ -272,8 +273,8 @@ class IslandService : Service() {
         )
         val notif = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_app_logo)
-            .setContentTitle("TurboIsland v2 đang chạy")
-            .setContentText("Chạm để cấu hình tính năng hoặc tắt thanh nổi")
+            .setContentTitle("TurboIsland v3 đang chạy")
+            .setContentText("Chạm để mở cài đặt, Mod Skin hoặc tắt thanh nổi")
             .setOngoing(true)
             .setContentIntent(openIntent)
             .build()
@@ -292,8 +293,7 @@ class IslandService : Service() {
         pingExecutor = Executors.newSingleThreadScheduledExecutor().apply {
             scheduleAtFixedRate({
                 if (!isRunning) return@scheduleAtFixedRate
-                val ms = measureTcpPing()
-                currentPingMs = ms
+                currentPingMs = measureTcpPing()
             }, 0, 2, TimeUnit.SECONDS)
         }
     }
@@ -364,7 +364,7 @@ class IslandService : Service() {
         notifBannerView.addView(notifTitleText)
         notifBannerView.addView(notifBodyText)
 
-        // 3. Expanded Modular Game Turbo Panel (Scrollable for landscape safety)
+        // 3. Expanded Modular Game Turbo Panel
         panelScroll = ScrollView(this).apply {
             visibility = View.GONE
             isVerticalScrollBarEnabled = false
@@ -489,11 +489,11 @@ class IslandService : Service() {
         brightRow.addView(brightSeek, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         panelView.addView(brightRow, lpTop(5))
 
-        // Module: Quick Tools Grid (dynamically populated from enabled Prefs!)
+        // Module: Quick Tools Grid
         toolsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         panelView.addView(toolsContainer, lpTop(8))
 
-        // Module: Countdown Quick Presets (shown when Timer module is enabled)
+        // Module: Countdown Quick Presets
         countdownRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -601,6 +601,7 @@ class IslandService : Service() {
 
     private fun rebuildToolsGrid() {
         toolsContainer.removeAllViews()
+        modSkinChip = null
         autoClickChip = null
         antiAfkChip = null
         blackoutChip = null
@@ -609,6 +610,9 @@ class IslandService : Service() {
         timerChip = null
 
         val items = mutableListOf<TextView>()
+        if (Prefs.isFeatureEnabled(this, Prefs.FEAT_MOD_SKIN)) {
+            modSkinChip = toolChip("Mod Skin") { openMainApp(tabIndex = 1) }.also { items.add(it) }
+        }
         if (Prefs.isFeatureEnabled(this, Prefs.FEAT_AUTOCLICK)) {
             autoClickChip = toolChip("Auto Click") {
                 if (autoClicker.isVisible) autoClicker.hide() else autoClicker.show()
@@ -630,10 +634,9 @@ class IslandService : Service() {
         if (Prefs.isFeatureEnabled(this, Prefs.FEAT_TIMER)) {
             timerChip = toolChip("Giờ chơi") { toggleTimer() }.also { items.add(it) }
         }
-        items.add(toolChip("Cài đặt") { openMainApp() })
+        items.add(toolChip("Cài đặt") { openMainApp(tabIndex = 0) })
 
-        val perRow = 3
-        items.chunked(perRow).forEachIndexed { rIdx, rowItems ->
+        items.chunked(3).forEachIndexed { rIdx, rowItems ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             rowItems.forEachIndexed { cIdx, btn ->
                 row.addView(btn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
@@ -731,13 +734,17 @@ class IslandService : Service() {
             startActivity(launch)
             if (isExpanded) toggleExpand()
         } else {
-            openMainApp()
+            openMainApp(tabIndex = 0)
         }
     }
 
-    private fun openMainApp() {
+    private fun openMainApp(tabIndex: Int) {
         if (isExpanded) toggleExpand()
-        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val intent = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .putExtra(MainActivity.EXTRA_OPEN_TAB, tabIndex)
+        startActivity(intent)
+        IslandBus.onOpenTabRequested?.invoke(tabIndex)
     }
 
     private fun toggleExpand() {
@@ -937,6 +944,7 @@ class IslandService : Service() {
             trackTitleText.text = extTitle ?: "Điều khiển nhạc ngoài"
         }
 
+        val activeMods = Prefs.getInstalledMods(this).size
         val parts = mutableListOf<String>()
         val sig = Prefs.getSignature(this)
         if (sig.isNotEmpty() && !timerRunning && countdownRemaining <= 0) parts.add(sig)
@@ -950,6 +958,9 @@ class IslandService : Service() {
             if (currentPingMs > 0) parts.add("${currentPingMs}ms")
         } else {
             parts.add("${if (isCharging) "⚡" else ""}$lastBat%")
+        }
+        if (activeMods > 0 && Prefs.isFeatureEnabled(this, Prefs.FEAT_MOD_SKIN)) {
+            parts.add("Mod:$activeMods")
         }
         if (antiAfkEnabled) parts.add("AFK")
         pillText.text = parts.joinToString(" • ")
@@ -970,7 +981,7 @@ class IslandService : Service() {
         }
     }
 
-    // --- Anti-AFK (Treo game chống văng) ---
+    // --- Anti-AFK ---
     private fun toggleAntiAfk() {
         if (antiAfkEnabled) {
             disableAntiAfk()
@@ -1017,7 +1028,6 @@ class IslandService : Service() {
     private fun performAntiAfkPulse() {
         if (!TurboAccessibilityService.isConnected) return
         if (blackoutView != null) {
-            // Temporarily make blackout pass-through so the anti-AFK tap reaches the game underneath
             val bv = blackoutView ?: return
             val lp = bv.layoutParams as? WindowManager.LayoutParams ?: return
             lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -1048,9 +1058,7 @@ class IslandService : Service() {
         if (blackoutView != null) return
         if (isExpanded) toggleExpand()
 
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-        }
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val holder = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -1121,7 +1129,6 @@ class IslandService : Service() {
         val afkState = if (antiAfkEnabled) " • Chống văng BẬT" else ""
         blackoutInfoText?.text = "Pin $lastBat% • ${lastTemp.toInt()}°C$afkState"
         if (tickCount % 30 == 0) {
-            // Subtle OLED burn-in drift
             val shift = ((tickCount / 30) % 3 - 1) * dp(18)
             blackoutHolder?.translationY = shift.toFloat()
         }
@@ -1304,6 +1311,11 @@ class IslandService : Service() {
     private fun updateToolButtons() {
         val dndOn = notifManager.isNotificationPolicyAccessGranted &&
             notifManager.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
+        val activeMods = Prefs.getInstalledMods(this).size
+        modSkinChip?.let {
+            it.text = if (activeMods > 0) "Mod ($activeMods)" else "Mod Skin"
+            styleToolChip(it, activeMods > 0)
+        }
         autoClickChip?.let { styleToolChip(it, autoClicker.isVisible) }
         antiAfkChip?.let { styleToolChip(it, antiAfkEnabled) }
         blackoutChip?.let { styleToolChip(it, blackoutView != null) }
@@ -1312,7 +1324,6 @@ class IslandService : Service() {
         timerChip?.let { styleToolChip(it, timerRunning || countdownRemaining > 0) }
     }
 
-    // --- UI Helpers ---
     private fun styleToolChip(view: TextView, active: Boolean) {
         view.background = roundBg(
             if (active) "#0F2B22" else "#161C26",
@@ -1379,7 +1390,6 @@ class IslandService : Service() {
     private fun vis(show: Boolean) = if (show) View.VISIBLE else View.GONE
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    // Animated Music Equalizer Bars
     private class EqualizerView(ctx: Context) : View(ctx) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#00E5A0")
@@ -1404,7 +1414,6 @@ class IslandService : Service() {
         }
     }
 
-    // Pro Customizable Crosshair
     private class CrosshairView(
         ctx: Context,
         private val style: Int,

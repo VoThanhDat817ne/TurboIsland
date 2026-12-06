@@ -3,6 +3,8 @@ package com.turboisland
 import android.Manifest
 import android.app.AlertDialog
 import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -12,6 +14,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.TextUtils
@@ -24,13 +27,32 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.widget.doAfterTextChanged
+import org.json.JSONArray
+import org.json.JSONObject
+import rikka.shizuku.Shizuku
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        const val EXTRA_OPEN_TAB = "extra_open_tab"
+        private const val REQ_SHIZUKU = 2026
+    }
 
     private lateinit var toggleBtn: TextView
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
 
+    // Top Navigation Tabs
+    private lateinit var tabToolBtn: TextView
+    private lateinit var tabModBtn: TextView
+    private lateinit var toolTabView: LinearLayout
+    private lateinit var modTabView: LinearLayout
+    private var currentTab = 0
+
+    // Tool tab views
     private lateinit var permOverlayBadge: TextView
     private lateinit var permNotifBadge: TextView
     private lateinit var permAccessBadge: TextView
@@ -47,6 +69,30 @@ class MainActivity : AppCompatActivity() {
     private lateinit var acMultiChip: TextView
     private lateinit var chStyleRow: LinearLayout
     private lateinit var chColorRow: LinearLayout
+
+    // Mod Skin tab views
+    private lateinit var modAccessStatusText: TextView
+    private lateinit var modShizukuBtn: TextView
+    private lateinit var modSafBtn: TextView
+    private lateinit var modProgressBanner: TextView
+    private lateinit var installedModsContainer: LinearLayout
+    private lateinit var onlineCatalogContainer: LinearLayout
+    private lateinit var catalogUrlInput: EditText
+    private lateinit var catalogSearchInput: EditText
+    private var cachedOnlineSkins: List<OnlineSkinItem> = emptyList()
+    private var isModBusy = false
+
+    private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == REQ_SHIZUKU) {
+            if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                ModSkinManager.ensureShizukuBound()
+                Toast.makeText(this, "Đã kết nối Shizuku thành công!", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Bạn chưa cấp quyền Shizuku", Toast.LENGTH_SHORT).show()
+            }
+            updateModAccessStatus()
+        }
+    }
 
     private val notifLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -71,10 +117,40 @@ class MainActivity : AppCompatActivity() {
         notifyIslandRefresh()
     }
 
+    private val safTreePicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching { contentResolver.takePersistableUriPermission(uri, flags) }
+        Prefs.setSafTreeUri(this, uri.toString())
+        updateModAccessStatus()
+        Toast.makeText(this, "Đã lưu quyền thư mục SAF", Toast.LENGTH_SHORT).show()
+    }
+
+    private val modZipPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        promptInstallLocalZip(uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
+
+        runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermListener) }
         IslandBus.onStateChanged = { runOnUiThread { updateToggleUi() } }
+        IslandBus.onOpenTabRequested = { tab -> runOnUiThread { switchTab(tab) } }
+
+        val initTab = intent?.getIntExtra(EXTRA_OPEN_TAB, 0) ?: 0
+        switchTab(initTab)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val tab = intent.getIntExtra(EXTRA_OPEN_TAB, currentTab)
+        switchTab(tab)
     }
 
     override fun onResume() {
@@ -86,11 +162,15 @@ class MainActivity : AppCompatActivity() {
         updateThemeChips()
         updateAutoClickModeChips()
         renderCrosshairSelectors()
+        updateModAccessStatus()
+        renderInstalledMods()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        runCatching { Shizuku.removeRequestPermissionResultListener(shizukuPermListener) }
         IslandBus.onStateChanged = null
+        IslandBus.onOpenTabRequested = null
     }
 
     private fun buildUi(): View {
@@ -100,7 +180,7 @@ class MainActivity : AppCompatActivity() {
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(20), dp(16), dp(30))
+            setPadding(dp(16), dp(20), dp(16), dp(32))
         }
         scroll.addView(root, MATCH_PARENT, WRAP_CONTENT)
 
@@ -111,13 +191,13 @@ class MainActivity : AppCompatActivity() {
         }
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(TextView(this).apply {
-            text = "TurboIsland v2"
+            text = "TurboIsland v3"
             textSize = 23f
             setTextColor(Color.WHITE)
             setTypeface(null, Typeface.BOLD)
         })
         titleCol.addView(TextView(this).apply {
-            text = "Game Turbo • Auto Click • Dynamic Island"
+            text = "Game Turbo • Auto Click • Mod Skin LQ"
             textSize = 11.5f
             setTextColor(Color.parseColor("#7D889B"))
         })
@@ -149,10 +229,69 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(15), dp(16), dp(15))
             setOnClickListener { handleMasterToggle() }
         }
-        root.addView(toggleBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 16))
+        root.addView(toggleBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
 
+        // Main Section Switcher (Tool Game vs Mod Skin LQ)
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = cardBg("#121620", 14, "#232B3A", 1)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        tabToolBtn = TextView(this).apply {
+            text = "⚡ Tool Game"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setOnClickListener { switchTab(0) }
+        }
+        tabModBtn = TextView(this).apply {
+            text = "🎨 Mod Skin LQ"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setOnClickListener { switchTab(1) }
+        }
+        tabRow.addView(tabToolBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        tabRow.addView(tabModBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        root.addView(tabRow, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
+
+        toolTabView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        modTabView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        buildToolTabContent(toolTabView)
+        buildModTabContent(modTabView)
+
+        root.addView(toolTabView, lp(MATCH_PARENT, WRAP_CONTENT, top = 4))
+        root.addView(modTabView, lp(MATCH_PARENT, WRAP_CONTENT, top = 4))
+
+        return scroll
+    }
+
+    private fun switchTab(index: Int) {
+        currentTab = if (index == 1) 1 else 0
+        toolTabView.visibility = if (currentTab == 0) View.VISIBLE else View.GONE
+        modTabView.visibility = if (currentTab == 1) View.VISIBLE else View.GONE
+
+        tabToolBtn.background = if (currentTab == 0) cardBg("#00E5A0", 10, "#00E5A0", 0) else null
+        tabToolBtn.setTextColor(if (currentTab == 0) Color.parseColor("#06130E") else Color.parseColor("#94A3B8"))
+
+        tabModBtn.background = if (currentTab == 1) cardBg("#00E5A0", 10, "#00E5A0", 0) else null
+        tabModBtn.setTextColor(if (currentTab == 1) Color.parseColor("#06130E") else Color.parseColor("#94A3B8"))
+
+        if (currentTab == 1) {
+            updateModAccessStatus()
+            renderInstalledMods()
+        }
+    }
+
+    // ==================== TAB 1: TOOL GAME ====================
+    private fun buildToolTabContent(parent: LinearLayout) {
         // 1. Modular Feature Selector
-        root.addView(sectionTitle("CHỌN CHỨC NĂNG HIỆN TRONG MENU"))
+        parent.addView(sectionTitle("CHỌN CHỨC NĂNG HIỆN TRONG MENU"))
         val featCard = cardContainer()
         Prefs.ALL_FEATURES.forEachIndexed { idx, spec ->
             if (idx > 0) featCard.addView(divider())
@@ -165,10 +304,10 @@ class MainActivity : AppCompatActivity() {
                 notifyIslandRefresh()
             })
         }
-        root.addView(featCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+        parent.addView(featCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
         // 2. Permissions
-        root.addView(sectionTitle("QUYỀN HOẠT ĐỘNG"))
+        parent.addView(sectionTitle("QUYỀN HOẠT ĐỘNG"))
         val permCard = cardContainer()
         permOverlayBadge = addPermRow(permCard, "Hiển thị trên ứng dụng khác", "Bắt buộc để mở thanh đảo nổi") {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
@@ -203,12 +342,12 @@ class MainActivity : AppCompatActivity() {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
         }
-        root.addView(permCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+        parent.addView(permCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
         // 3. 3 Quick Games + Auto-Launch
-        root.addView(sectionTitle("3 GAME MỞ NHANH & TỰ BẬT"))
+        parent.addView(sectionTitle("3 GAME MỞ NHANH & TỰ BẬT"))
         slotsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        root.addView(slotsRow, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+        parent.addView(slotsRow, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
         val autoLaunchCard = cardContainer()
         autoLaunchCard.addView(switchRow(
@@ -216,10 +355,10 @@ class MainActivity : AppCompatActivity() {
             "Mở 1 trong 3 game trên là đảo tự hiện (cần bật Trợ năng)",
             Prefs.isAutoLaunch(this)
         ) { checked -> Prefs.setAutoLaunch(this, checked) })
-        root.addView(autoLaunchCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+        parent.addView(autoLaunchCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
         // 4. Auto Click & Anti-AFK Settings
-        root.addView(sectionTitle("CẤU HÌNH AUTO CLICK & CHỐNG VĂNG"))
+        parent.addView(sectionTitle("CẤU HÌNH AUTO CLICK & CHỐNG VĂNG"))
         val acCard = cardContainer()
         val acModeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -252,10 +391,10 @@ class MainActivity : AppCompatActivity() {
             current = Prefs.getAntiAfkIntervalSec(this),
             unit = "giây"
         ) { v -> Prefs.setAntiAfkIntervalSec(this, v) })
-        root.addView(acCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+        parent.addView(acCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
         // 5. Crosshair Pro Settings
-        root.addView(sectionTitle("TÂM NGẮM PRO"))
+        parent.addView(sectionTitle("TÂM NGẮM PRO"))
         val chCard = cardContainer()
         chStyleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -299,10 +438,10 @@ class MainActivity : AppCompatActivity() {
             Prefs.setCrosshairOffsetY(this, v)
             notifyIslandRefresh()
         })
-        root.addView(chCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+        parent.addView(chCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
         // 6. Theme, Signature, Auto-Fade, Edge Snap
-        root.addView(sectionTitle("GIAO DIỆN & HÀNH VI ĐẢO NỔI"))
+        parent.addView(sectionTitle("GIAO DIỆN & HÀNH VI ĐẢO NỔI"))
         val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         iosChip = chipBtn("iOS Dynamic") {
             Prefs.setTheme(this, Prefs.THEME_IOS)
@@ -316,7 +455,7 @@ class MainActivity : AppCompatActivity() {
         }
         themeRow.addView(iosChip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
         themeRow.addView(cyberChip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(8) })
-        root.addView(themeRow, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+        parent.addView(themeRow, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
         val islandCard = cardContainer()
         val sigRow = LinearLayout(this).apply {
@@ -373,7 +512,7 @@ class MainActivity : AppCompatActivity() {
             "Thả tay sẽ tự hít gọn vào mép trái/phải hoặc tai thỏ",
             Prefs.isEdgeSnap(this)
         ) { checked -> Prefs.setEdgeSnap(this, checked) })
-        root.addView(islandCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+        parent.addView(islandCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
         // 7. Music Playlist
         val musicHeader = LinearLayout(this).apply {
@@ -394,14 +533,475 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { audioPicker.launch(arrayOf("audio/*")) }
         }
         musicHeader.addView(addMusicBtn)
-        root.addView(musicHeader, lp(MATCH_PARENT, WRAP_CONTENT, top = 20))
+        parent.addView(musicHeader, lp(MATCH_PARENT, WRAP_CONTENT, top = 20))
 
         trackContainer = cardContainer()
-        root.addView(trackContainer, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
-
-        return scroll
+        parent.addView(trackContainer, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
     }
 
+    // ==================== TAB 2: MOD SKIN LIÊN QUÂN ====================
+    private fun buildModTabContent(parent: LinearLayout) {
+        modProgressBanner = TextView(this).apply {
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#00E5A0"))
+            background = cardBg("#0F2922", 14, "#00E5A0", 1)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            visibility = View.GONE
+        }
+        parent.addView(modProgressBanner, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
+
+        // 1. Storage Access Card (Shizuku + SAF)
+        parent.addView(sectionTitle("KẾT NỐI THƯ MỤC GAME (SHIZUKU & SAF)"))
+        val accessCard = cardContainer()
+        modAccessStatusText = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setPadding(dp(2), dp(10), dp(2), dp(8))
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        accessCard.addView(modAccessStatusText)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        modShizukuBtn = chipBtn("Kết nối Shizuku") {
+            if (!ModSkinManager.isShizukuRunning()) {
+                Toast.makeText(this, "Hãy mở app Shizuku và bấm Khởi động trước", Toast.LENGTH_LONG).show()
+            } else {
+                val ok = ModSkinManager.requestShizukuPermission(REQ_SHIZUKU)
+                if (ok) {
+                    Toast.makeText(this, "Shizuku đã sẵn sàng!", Toast.LENGTH_SHORT).show()
+                }
+                updateModAccessStatus()
+            }
+        }
+        modSafBtn = chipBtn("Cấp quyền SAF") {
+            openSafForAov()
+        }
+        btnRow.addView(modShizukuBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        btnRow.addView(modSafBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+        accessCard.addView(btnRow)
+        parent.addView(accessCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+
+        // 2. Installed Mods & 1-Tap Restore
+        val instHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        instHeader.addView(
+            sectionTitle("MOD ĐANG CÀI & BACKUP GỐC").apply { setPadding(0, 0, 0, 0) },
+            LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+        )
+        val restoreAllBtn = TextView(this).apply {
+            text = "↺ Gỡ hết về zin"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FF4D6A"))
+            background = cardBg("#2B141C", 12, "#FF4D6A", 1)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener { confirmUninstallAll() }
+        }
+        instHeader.addView(restoreAllBtn)
+        parent.addView(instHeader, lp(MATCH_PARENT, WRAP_CONTENT, top = 20))
+
+        installedModsContainer = cardContainer()
+        parent.addView(installedModsContainer, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+
+        // 3. Install Local ZIP Mod
+        parent.addView(sectionTitle("CÀI MOD TỪ FILE .ZIP TRÊN MÁY"))
+        val localCard = cardContainer()
+        localCard.addView(TextView(this).apply {
+            text = "Chọn gói .zip mod skin đúng phiên bản Liên Quân. Tool tự động sao lưu file gốc trước khi chép đè."
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#8A96A8"))
+            setPadding(dp(2), dp(8), dp(2), dp(8))
+            setLineSpacing(dp(2).toFloat(), 1f)
+        })
+        val pickZipBtn = TextView(this).apply {
+            text = "+ CHỌN FILE .ZIP MOD SKIN"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#06130E"))
+            background = cardBg("#00E5A0", 12, "#00E5A0", 0)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setOnClickListener {
+                if (isModBusy) return@setOnClickListener
+                modZipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
+            }
+        }
+        localCard.addView(pickZipBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            bottomMargin = dp(8)
+        })
+        parent.addView(localCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+
+        // 4. Online Skin Catalog (JSON)
+        parent.addView(sectionTitle("KHO SKIN ONLINE (TỪ LINK JSON)"))
+        val onlineCard = cardContainer()
+        catalogUrlInput = EditText(this).apply {
+            hint = "Dán link raw JSON (VD: https://.../skins.json)"
+            setText(Prefs.getModCatalogUrl(this@MainActivity))
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6B768A"))
+            textSize = 12.5f
+            setSingleLine(true)
+        }
+        onlineCard.addView(catalogUrlInput)
+
+        val onlineActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(8))
+        }
+        val fetchBtn = chipBtn("⬇ Tải danh sách") {
+            val url = catalogUrlInput.text.toString().trim()
+            if (url.isEmpty()) {
+                Toast.makeText(this, "Hãy dán link JSON danh sách skin trước", Toast.LENGTH_SHORT).show()
+                return@chipBtn
+            }
+            Prefs.setModCatalogUrl(this, url)
+            loadOnlineCatalog(url)
+        }.apply {
+            styleSelectChip(this, true, "#00E5A0")
+        }
+        val sampleBtn = chipBtn("📋 Copy mẫu JSON") {
+            copySampleJson()
+        }.apply {
+            styleSelectChip(this, false, "#00E5A0")
+        }
+        onlineActions.addView(fetchBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.3f).apply { marginEnd = dp(6) })
+        onlineActions.addView(sampleBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        onlineCard.addView(onlineActions)
+
+        catalogSearchInput = EditText(this).apply {
+            hint = "Tìm tên tướng hoặc tên skin..."
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6B768A"))
+            textSize = 12.5f
+            setSingleLine(true)
+            visibility = View.GONE
+            doAfterTextChanged { renderOnlineCatalog() }
+        }
+        onlineCard.addView(catalogSearchInput)
+
+        onlineCatalogContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        onlineCard.addView(onlineCatalogContainer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            topMargin = dp(4)
+        })
+        parent.addView(onlineCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+
+        parent.addView(TextView(this).apply {
+            text = "Lưu ý an toàn: Chỉ nên test skin trên tài khoản phụ, đóng hẳn game Liên Quân trước khi cài hoặc gỡ mod để game nhận tài nguyên chuẩn."
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#6B768A"))
+            setPadding(dp(4), dp(12), dp(4), 0)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        })
+    }
+
+    private fun updateModAccessStatus() {
+        val aovInstalled = ModSkinManager.isAovInstalled(this)
+        val mode = ModSkinManager.detectAccessMode(this)
+        val shizukuRunning = ModSkinManager.isShizukuRunning()
+
+        val gameLine = if (aovInstalled) {
+            "• Game Liên Quân: Đã cài đặt (com.garena.game.kgvn)"
+        } else {
+            "• Game Liên Quân: Chưa thấy trên máy"
+        }
+        val modeLine = when (mode) {
+            ModSkinManager.AccessMode.SHIZUKU -> "• Quyền truy cập: Shizuku (Ưu tiên • Chạy mượt Android 13–15)"
+            ModSkinManager.AccessMode.SAF -> "• Quyền truy cập: SAF (Đã cấp thư mục Android/data)"
+            ModSkinManager.AccessMode.NONE -> if (shizukuRunning) {
+                "• Quyền truy cập: Shizuku đang chạy — bấm 'Kết nối Shizuku'"
+            } else {
+                "• Quyền truy cập: Chưa cấp (Bật Shizuku hoặc chọn SAF)"
+            }
+        }
+        modAccessStatusText.text = "$gameLine
+$modeLine"
+        styleSelectChip(modShizukuBtn, mode == ModSkinManager.AccessMode.SHIZUKU, "#00E5A0")
+        styleSelectChip(modSafBtn, ModSkinManager.hasValidSaf(this), "#38BDF8")
+    }
+
+    private fun openSafForAov() {
+        val hintUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:Android/data/com.garena.game.kgvn"
+            )
+        } else {
+            null
+        }
+        runCatching { safTreePicker.launch(hintUri) }
+            .onFailure {
+                Toast.makeText(
+                    this,
+                    "Android 14/15 chặn chọn Android/data trực tiếp — hãy dùng Shizuku ở nút bên cạnh",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+    }
+
+    private fun promptInstallLocalZip(uri: Uri) {
+        val rawName = queryFileName(uri)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(4))
+        }
+        val heroInput = EditText(this).apply {
+            hint = "Tên tướng (VD: Nakroth, Lauriel...)"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6B768A"))
+            setSingleLine(true)
+        }
+        val nameInput = EditText(this).apply {
+            hint = "Tên trang phục"
+            setText(rawName)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6B768A"))
+            setSingleLine(true)
+        }
+        box.addView(heroInput)
+        box.addView(nameInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+
+        AlertDialog.Builder(this)
+            .setTitle("Cài gói Mod Skin")
+            .setView(box)
+            .setPositiveButton("Backup & Cài") { _, _ ->
+                runModTask("Đang chuẩn bị cài mod...") { updateStatus ->
+                    ModSkinManager.installFromLocalUri(
+                        ctx = this,
+                        uri = uri,
+                        hero = heroInput.text.toString().trim(),
+                        name = nameInput.text.toString().trim(),
+                        onProgress = updateStatus
+                    )
+                }
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+    }
+
+    private fun loadOnlineCatalog(url: String) {
+        onlineCatalogContainer.removeAllViews()
+        onlineCatalogContainer.addView(TextView(this).apply {
+            text = "Đang tải danh sách skin từ server..."
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(2), dp(8), dp(2), dp(8))
+        })
+        Thread {
+            val res = ModSkinManager.fetchOnlineCatalog(url)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                res.onSuccess { list ->
+                    cachedOnlineSkins = list
+                    catalogSearchInput.visibility = if (list.isNotEmpty()) View.VISIBLE else View.GONE
+                    renderOnlineCatalog()
+                }.onFailure { err ->
+                    onlineCatalogContainer.removeAllViews()
+                    onlineCatalogContainer.addView(TextView(this).apply {
+                        text = "Lỗi tải danh sách: ${err.message}"
+                        textSize = 12f
+                        setTextColor(Color.parseColor("#FF4D6A"))
+                        setPadding(dp(2), dp(8), dp(2), dp(8))
+                    })
+                }
+            }
+        }.start()
+    }
+
+    private fun renderOnlineCatalog() {
+        onlineCatalogContainer.removeAllViews()
+        if (cachedOnlineSkins.isEmpty()) {
+            onlineCatalogContainer.addView(TextView(this).apply {
+                text = "Chưa có dữ liệu kho online. Dán link JSON của bạn rồi bấm 'Tải danh sách'."
+                textSize = 12f
+                setTextColor(Color.parseColor("#6B768A"))
+                setPadding(dp(2), dp(6), dp(2), dp(8))
+            })
+            return
+        }
+        val q = catalogSearchInput.text?.toString()?.trim()?.lowercase().orEmpty()
+        val filtered = cachedOnlineSkins.filter {
+            q.isEmpty() || it.hero.lowercase().contains(q) || it.name.lowercase().contains(q)
+        }
+        if (filtered.isEmpty()) {
+            onlineCatalogContainer.addView(TextView(this).apply {
+                text = "Không tìm thấy skin khớp từ khóa '$q'."
+                textSize = 12f
+                setTextColor(Color.parseColor("#6B768A"))
+                setPadding(dp(2), dp(8), dp(2), dp(8))
+            })
+            return
+        }
+        filtered.forEachIndexed { idx, item ->
+            if (idx > 0) onlineCatalogContainer.addView(divider())
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(2), dp(10), dp(2), dp(10))
+            }
+            val infoCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            infoCol.addView(TextView(this).apply {
+                text = "${item.hero} — ${item.name}"
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+            })
+            infoCol.addView(TextView(this).apply {
+                text = "Bản ${item.version} • ${item.size}"
+                textSize = 11f
+                setTextColor(Color.parseColor("#7D889B"))
+            })
+            val installBtn = TextView(this).apply {
+                text = "Tải & Cài"
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#00E5A0"))
+                background = cardBg("#102922", 10, "#00E5A0", 1)
+                setPadding(dp(11), dp(7), dp(11), dp(7))
+                setOnClickListener {
+                    if (isModBusy) return@setOnClickListener
+                    runModTask("Đang tải ${item.name}...") { updateStatus ->
+                        ModSkinManager.downloadAndInstallSkin(this@MainActivity, item, updateStatus)
+                    }
+                }
+            }
+            row.addView(infoCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+            row.addView(installBtn)
+            onlineCatalogContainer.addView(row)
+        }
+    }
+
+    private fun renderInstalledMods() {
+        installedModsContainer.removeAllViews()
+        val list = Prefs.getInstalledMods(this)
+        if (list.isEmpty()) {
+            installedModsContainer.addView(TextView(this).apply {
+                text = "Trạng thái: Game đang ở bản gốc (Zin) — chưa cài mod nào."
+                textSize = 12f
+                setTextColor(Color.parseColor("#6B768A"))
+                setPadding(dp(2), dp(8), dp(2), dp(8))
+            })
+            return
+        }
+        val fmt = SimpleDateFormat("HH:mm dd/MM", Locale.getDefault())
+        list.forEachIndexed { idx, mod ->
+            if (idx > 0) installedModsContainer.addView(divider())
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(2), dp(10), dp(2), dp(10))
+            }
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(this).apply {
+                text = "${mod.hero} • ${mod.name}"
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#00E5A0"))
+            })
+            val timeStr = if (mod.installedAt > 0) fmt.format(Date(mod.installedAt)) else ""
+            col.addView(TextView(this).apply {
+                text = "${mod.files.size} file (${mod.source}) • $timeStr"
+                textSize = 11f
+                setTextColor(Color.parseColor("#8A96A8"))
+            })
+            val removeBtn = TextView(this).apply {
+                text = "Gỡ về zin"
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#FF4D6A"))
+                background = cardBg("#2B141C", 10, "#FF4D6A", 1)
+                setPadding(dp(10), dp(7), dp(10), dp(7))
+                setOnClickListener {
+                    if (isModBusy) return@setOnClickListener
+                    runModTask("Đang gỡ ${mod.name}...") { updateStatus ->
+                        ModSkinManager.uninstallMod(this@MainActivity, mod, updateStatus)
+                    }
+                }
+            }
+            row.addView(col, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+            row.addView(removeBtn)
+            installedModsContainer.addView(row)
+        }
+    }
+
+    private fun confirmUninstallAll() {
+        val list = Prefs.getInstalledMods(this)
+        if (list.isEmpty()) {
+            Toast.makeText(this, "Không có mod nào đang cài", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Gỡ toàn bộ Mod về gốc?")
+            .setMessage("Tool sẽ khôi phục lại toàn bộ ${list.size} gói mod từ bản sao lưu gốc.")
+            .setPositiveButton("Gỡ tất cả") { _, _ ->
+                runModTask("Đang khôi phục toàn bộ file gốc...") { updateStatus ->
+                    ModSkinManager.uninstallAllMods(this, updateStatus)
+                }
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+    }
+
+    private fun <T> runModTask(initialMsg: String, block: (updateStatus: (String) -> Unit) -> Result<T>) {
+        if (isModBusy) return
+        isModBusy = true
+        modProgressBanner.visibility = View.VISIBLE
+        modProgressBanner.setTextColor(Color.parseColor("#00E5A0"))
+        modProgressBanner.text = initialMsg
+
+        Thread {
+            val res = block { msg ->
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) modProgressBanner.text = msg
+                }
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                isModBusy = false
+                res.onSuccess {
+                    modProgressBanner.visibility = View.GONE
+                    renderInstalledMods()
+                    notifyIslandRefresh()
+                    Toast.makeText(this, "Hoàn tất thành công!", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    modProgressBanner.setTextColor(Color.parseColor("#FF4D6A"))
+                    modProgressBanner.text = "Lỗi: ${err.message}"
+                }
+            }
+        }.start()
+    }
+
+    private fun copySampleJson() {
+        val arr = JSONArray()
+        arr.put(
+            JSONObject()
+                .put("id", "nakroth_thu_ve_than")
+                .put("hero", "Nakroth")
+                .put("name", "Thứ Nguyên Vệ Thần")
+                .put("version", "1.56")
+                .put("size", "18.5 MB")
+                .put("zipUrl", "https://example.com/mods/nakroth_tvt.zip")
+        )
+        arr.put(
+            JSONObject()
+                .put("id", "lauriel_tinh_van")
+                .put("hero", "Lauriel")
+                .put("name", "Tinh Vân Sứ")
+                .put("version", "1.56")
+                .put("size", "14.2 MB")
+                .put("zipUrl", "https://example.com/mods/lauriel_tinhvan.zip")
+        )
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("TurboIsland Skins JSON", arr.toString(2)))
+        Toast.makeText(this, "Đã copy mẫu JSON vào bộ nhớ tạm!", Toast.LENGTH_SHORT).show()
+    }
+
+    // ==================== SHARED HELPERS ====================
     private fun handleMasterToggle() {
         if (IslandService.isRunning) {
             stopService(Intent(this, IslandService::class.java))
@@ -679,7 +1279,7 @@ class MainActivity : AppCompatActivity() {
                 if (idx >= 0) return c.getString(idx).substringBeforeLast('.')
             }
         }
-        return uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "Track"
+        return uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "File"
     }
 
     private fun notifyIslandRefresh() {

@@ -7,16 +7,40 @@ import org.json.JSONObject
 data class TrackItem(val uri: String, val name: String)
 data class IslandNotifEvent(val appLabel: String, val title: String, val text: String)
 
+data class OnlineSkinItem(
+    val id: String,
+    val hero: String,
+    val name: String,
+    val version: String,
+    val size: String,
+    val zipUrl: String
+)
+
+data class ModFileEntry(
+    val relPath: String,
+    val existedBefore: Boolean
+)
+
+data class InstalledModRecord(
+    val id: String,
+    val hero: String,
+    val name: String,
+    val source: String,
+    val installedAt: Long,
+    val files: List<ModFileEntry>
+)
+
 object IslandBus {
     var onStateChanged: ((Boolean) -> Unit)? = null
     var onNotificationPosted: ((IslandNotifEvent) -> Unit)? = null
     var onAutoClickStateChanged: ((Boolean) -> Unit)? = null
+    var onOpenTabRequested: ((Int) -> Unit)? = null
 }
 
 data class FeatureSpec(val key: String, val title: String, val desc: String, val defaultOn: Boolean = true)
 
 object Prefs {
-    private const val FILE = "turbo_island_v2_prefs"
+    private const val FILE = "turbo_island_v3_prefs"
 
     const val THEME_IOS = 0
     const val THEME_CYBER = 1
@@ -33,12 +57,13 @@ object Prefs {
     const val FEAT_STATS = "feat_stats"
     const val FEAT_GAMES = "feat_games"
     const val FEAT_MUSIC = "feat_music"
-    const val FEAT_VOLUME = "feat_volume"
-    const val FEAT_BRIGHTNESS = "feat_brightness"
+    const val FEAT_MOD_SKIN = "feat_mod_skin"
     const val FEAT_AUTOCLICK = "feat_autoclick"
     const val FEAT_ANTIAFK = "feat_antiafk"
     const val FEAT_BLACKOUT = "feat_blackout"
     const val FEAT_CROSSHAIR = "feat_crosshair"
+    const val FEAT_VOLUME = "feat_volume"
+    const val FEAT_BRIGHTNESS = "feat_brightness"
     const val FEAT_DND = "feat_dnd"
     const val FEAT_TIMER = "feat_timer"
     const val FEAT_ISLAND_NOTIF = "feat_island_notif"
@@ -46,6 +71,7 @@ object Prefs {
     val ALL_FEATURES = listOf(
         FeatureSpec(FEAT_STATS, "Đo FPS, Ping & Tốc độ mạng", "Hiện FPS khung hình, độ trễ ms và KB/s trực tiếp"),
         FeatureSpec(FEAT_GAMES, "3 Game mở nhanh", "Nút bấm mở nhanh 3 game đã chọn"),
+        FeatureSpec(FEAT_MOD_SKIN, "Mod Skin Liên Quân", "Nút mở nhanh kho Mod Skin & trạng thái mod trên đảo"),
         FeatureSpec(FEAT_MUSIC, "Trình phát & Sóng nhạc", "Nghe nhạc máy hoặc điều khiển & xem tên bài nhạc ngoài"),
         FeatureSpec(FEAT_AUTOCLICK, "Auto Click tùy chỉnh", "Kéo thả vòng tròn 1 điểm hoặc nhiều điểm theo thứ tự"),
         FeatureSpec(FEAT_ANTIAFK, "Treo game chống văng", "Giữ máy thức + tự chạm nhẹ chống kick AFK"),
@@ -155,4 +181,63 @@ object Prefs {
 
     fun getCrosshairOffsetY(ctx: Context): Int = sp(ctx).getInt("ch_oy", 0).coerceIn(-40, 40)
     fun setCrosshairOffsetY(ctx: Context, v: Int) = sp(ctx).edit().putInt("ch_oy", v.coerceIn(-40, 40)).apply()
+
+    // Mod Skin Manager storage
+    fun getModCatalogUrl(ctx: Context): String = sp(ctx).getString("mod_catalog_url", "") ?: ""
+    fun setModCatalogUrl(ctx: Context, url: String) = sp(ctx).edit().putString("mod_catalog_url", url.trim()).apply()
+
+    fun getSafTreeUri(ctx: Context): String? = sp(ctx).getString("saf_tree_uri", null)
+    fun setSafTreeUri(ctx: Context, uri: String?) {
+        sp(ctx).edit().apply {
+            if (uri.isNullOrBlank()) remove("saf_tree_uri") else putString("saf_tree_uri", uri)
+        }.apply()
+    }
+
+    fun getInstalledMods(ctx: Context): MutableList<InstalledModRecord> {
+        val raw = sp(ctx).getString("installed_mods", "[]") ?: "[]"
+        val list = mutableListOf<InstalledModRecord>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val fArr = obj.optJSONArray("files") ?: JSONArray()
+                val files = mutableListOf<ModFileEntry>()
+                for (j in 0 until fArr.length()) {
+                    val fo = fArr.getJSONObject(j)
+                    files.add(ModFileEntry(fo.getString("relPath"), fo.optBoolean("existedBefore", false)))
+                }
+                list.add(
+                    InstalledModRecord(
+                        id = obj.getString("id"),
+                        hero = obj.optString("hero", "Liên Quân"),
+                        name = obj.getString("name"),
+                        source = obj.optString("source", "ZIP"),
+                        installedAt = obj.optLong("installedAt", 0L),
+                        files = files
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun saveInstalledMods(ctx: Context, list: List<InstalledModRecord>) {
+        val arr = JSONArray()
+        list.forEach { mod ->
+            val fArr = JSONArray()
+            mod.files.forEach { f ->
+                fArr.put(JSONObject().put("relPath", f.relPath).put("existedBefore", f.existedBefore))
+            }
+            arr.put(
+                JSONObject()
+                    .put("id", mod.id)
+                    .put("hero", mod.hero)
+                    .put("name", mod.name)
+                    .put("source", mod.source)
+                    .put("installedAt", mod.installedAt)
+                    .put("files", fArr)
+            )
+        }
+        sp(ctx).edit().putString("installed_mods", arr.toString()).apply()
+    }
 }
