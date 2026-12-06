@@ -1,5 +1,6 @@
 package com.turboisland
 
+import android.animation.ValueAnimator
 import android.app.*
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.net.TrafficStats
 import android.net.Uri
 import android.os.*
 import android.provider.Settings
@@ -20,10 +22,16 @@ import android.transition.TransitionManager
 import android.view.*
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.animation.DecelerateInterpolator
 import android.widget.*
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 class IslandService : Service() {
@@ -39,43 +47,149 @@ class IslandService : Service() {
     private lateinit var audioManager: AudioManager
     private lateinit var notifManager: NotificationManager
     private lateinit var actManager: ActivityManager
+    private lateinit var powerManager: PowerManager
+    private lateinit var autoClicker: AutoClickController
 
     private lateinit var rootView: FrameLayout
     private lateinit var pillView: LinearLayout
+    private lateinit var notifBannerView: LinearLayout
+    private lateinit var panelScroll: ScrollView
     private lateinit var panelView: LinearLayout
     private lateinit var islandParams: WindowManager.LayoutParams
 
-    // Dynamic UI elements
+    // Pill elements
     private lateinit var pillIndicator: View
+    private lateinit var equalizerView: EqualizerView
     private lateinit var pillText: TextView
+
+    // Island Notification Banner elements
+    private lateinit var notifTitleText: TextView
+    private lateinit var notifBodyText: TextView
+
+    // Panel elements
     private lateinit var panelStatsText: TextView
+    private lateinit var perfSection: LinearLayout
+    private lateinit var fpsBadge: TextView
+    private lateinit var pingBadge: TextView
+    private lateinit var netBadge: TextView
     private lateinit var gameRow: LinearLayout
+    private lateinit var musicBox: LinearLayout
     private lateinit var trackTitleText: TextView
     private lateinit var playPauseBtn: TextView
+    private lateinit var volRow: LinearLayout
     private lateinit var volumeSeek: SeekBar
-    private lateinit var dndBtn: TextView
-    private lateinit var crosshairBtn: TextView
-    private lateinit var timerBtn: TextView
+    private lateinit var brightRow: LinearLayout
+    private lateinit var brightSeek: SeekBar
+    private lateinit var toolsContainer: LinearLayout
+    private lateinit var countdownRow: LinearLayout
+
+    // Dynamic chips
+    private var autoClickChip: TextView? = null
+    private var antiAfkChip: TextView? = null
+    private var blackoutChip: TextView? = null
+    private var crosshairChip: TextView? = null
+    private var dndChip: TextView? = null
+    private var timerChip: TextView? = null
 
     // States
     private var isExpanded = false
     private var savedPillX = 0
     private var crosshairView: View? = null
+    private var blackoutView: FrameLayout? = null
+    private var blackoutClockText: TextView? = null
+    private var blackoutInfoText: TextView? = null
+    private var blackoutHolder: LinearLayout? = null
+    private var lastBlackoutTap = 0L
+
+    private var antiAfkEnabled = false
+    private var antiAfkWakeLock: PowerManager.WakeLock? = null
+    private var antiAfkCountdown = 45
+
     private var timerRunning = false
     private var timerSeconds = 0
+    private var countdownRemaining = 0
+
+    // Telemetry
+    private var lastBat = 0
+    private var lastTemp = 0f
+    private var isCharging = false
+    @Volatile private var currentPingMs = -1
+    private var currentFps = 60
+    private var currentNetText = "0 KB/s"
+    private var lastRxTxBytes = -1L
+    private var lastNetCheckMs = 0L
+    private var fpsFrameCount = 0
+    private var fpsWindowStartNs = 0L
     private var tickCount = 0
 
     // Music
     private var tracks = mutableListOf<TrackItem>()
     private var trackIndex = 0
     private var mediaPlayer: MediaPlayer? = null
-    private var isMusicPlaying = false
+    private var isLocalMusicPlaying = false
 
     private val handler = Handler(Looper.getMainLooper())
+    private var pingExecutor: ScheduledExecutorService? = null
+
+    private val fadeRunnable = Runnable {
+        if (!isExpanded && Prefs.isAutoFade(this)) {
+            val targetAlpha = Prefs.getFadeOpacity(this) / 100f
+            pillView.animate().alpha(targetAlpha).setDuration(300).start()
+        }
+    }
+
+    private val hideNotifRunnable = Runnable {
+        if (::notifBannerView.isInitialized && notifBannerView.visibility == View.VISIBLE) {
+            TransitionManager.beginDelayedTransition(rootView, AutoTransition().apply { duration = 180 })
+            notifBannerView.visibility = View.GONE
+            if (!isExpanded) pillView.visibility = View.VISIBLE
+            scheduleAutoFade()
+        }
+    }
+
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!isRunning) return
+            if (fpsWindowStartNs == 0L) fpsWindowStartNs = frameTimeNanos
+            fpsFrameCount++
+            val elapsedNs = frameTimeNanos - fpsWindowStartNs
+            if (elapsedNs >= 1_000_000_000L) {
+                currentFps = ((fpsFrameCount * 1_000_000_000L) / elapsedNs).toInt().coerceIn(1, 240)
+                fpsFrameCount = 0
+                fpsWindowStartNs = frameTimeNanos
+            }
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
     private val ticker = object : Runnable {
         override fun run() {
+            if (!isRunning) return
             if (timerRunning) timerSeconds++
-            if (tickCount % 2 == 0) updateSystemStats() else updatePillSummary()
+            if (countdownRemaining > 0) {
+                countdownRemaining--
+                if (countdownRemaining == 0) {
+                    vibrateAlert()
+                    Toast.makeText(this@IslandService, "Hết giờ đếm ngược!", Toast.LENGTH_SHORT).show()
+                }
+            }
+            if (antiAfkEnabled) {
+                antiAfkCountdown--
+                if (antiAfkCountdown <= 0) {
+                    antiAfkCountdown = Prefs.getAntiAfkIntervalSec(this@IslandService)
+                    performAntiAfkPulse()
+                }
+            }
+
+            updateNetworkSpeed()
+            if (tickCount % 2 == 0) {
+                updateSystemStats()
+            } else {
+                updateLiveLabels()
+            }
+            if (blackoutView != null) {
+                updateBlackoutInfo()
+            }
             tickCount++
             handler.postDelayed(this, 1000)
         }
@@ -96,12 +210,21 @@ class IslandService : Service() {
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         notifManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         actManager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+        powerManager = getSystemService(POWER_SERVICE) as PowerManager
+        autoClicker = AutoClickController(this, wm)
 
         startForegroundSelf()
         buildOverlay()
         reloadData()
         updateSystemStats()
+
+        IslandBus.onNotificationPosted = { ev -> handler.post { showIslandNotification(ev) } }
+        IslandBus.onAutoClickStateChanged = { handler.post { updateToolButtons() } }
+
+        Choreographer.getInstance().postFrameCallback(frameCallback)
+        startPingLoop()
         handler.post(ticker)
+        scheduleAutoFade()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -113,18 +236,30 @@ class IslandService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (::rootView.isInitialized) clampPosition()
+        if (::rootView.isInitialized) {
+            updatePanelMaxHeight()
+            clampPosition()
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        isRunning = false
+        IslandBus.onNotificationPosted = null
+        IslandBus.onAutoClickStateChanged = null
         handler.removeCallbacksAndMessages(null)
+        runCatching { Choreographer.getInstance().removeFrameCallback(frameCallback) }
+        pingExecutor?.shutdownNow()
+        pingExecutor = null
+
+        disableAntiAfk()
+        autoClicker.hide()
+        removeBlackout()
         releasePlayer()
         removeCrosshair()
         if (::rootView.isInitialized) {
             runCatching { wm.removeView(rootView) }
         }
-        isRunning = false
         IslandBus.onStateChanged?.invoke(false)
     }
 
@@ -137,8 +272,8 @@ class IslandService : Service() {
         )
         val notif = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_app_logo)
-            .setContentTitle("TurboIsland đang hoạt động")
-            .setContentText("Chạm để mở cài đặt hoặc tắt thanh nổi")
+            .setContentTitle("TurboIsland v2 đang chạy")
+            .setContentText("Chạm để cấu hình tính năng hoặc tắt thanh nổi")
             .setOngoing(true)
             .setContentIntent(openIntent)
             .build()
@@ -153,20 +288,42 @@ class IslandService : Service() {
         ServiceCompat.startForeground(this, NOTIF_ID, notif, fgsType)
     }
 
+    private fun startPingLoop() {
+        pingExecutor = Executors.newSingleThreadScheduledExecutor().apply {
+            scheduleAtFixedRate({
+                if (!isRunning) return@scheduleAtFixedRate
+                val ms = measureTcpPing()
+                currentPingMs = ms
+            }, 0, 2, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun measureTcpPing(): Int {
+        return try {
+            val t0 = SystemClock.elapsedRealtime()
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress("1.1.1.1", 443), 1200)
+            }
+            (SystemClock.elapsedRealtime() - t0).toInt().coerceAtLeast(1)
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
     private fun buildOverlay() {
         rootView = FrameLayout(this)
 
-        // 1. Collapsed Pill
+        // 1. Collapsed Dynamic Pill
         pillView = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(7), dp(14), dp(7))
+            setPadding(dp(11), dp(7), dp(13), dp(7))
         }
         pillIndicator = View(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#00E5A0"))
-            }
+            background = circleBg("#00E5A0")
+        }
+        equalizerView = EqualizerView(this).apply {
+            visibility = View.GONE
         }
         pillText = TextView(this).apply {
             text = "Turbo"
@@ -176,17 +333,49 @@ class IslandService : Service() {
             setPadding(dp(7), 0, 0, 0)
         }
         pillView.addView(pillIndicator, LinearLayout.LayoutParams(dp(7), dp(7)))
+        pillView.addView(equalizerView, LinearLayout.LayoutParams(dp(14), dp(11)).apply { marginStart = dp(6) })
         pillView.addView(pillText)
         attachDragAndTap(pillView, allowTapToggle = true)
 
-        // 2. Expanded Game Turbo Panel
+        // 2. Island Notification Banner
+        notifBannerView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            visibility = View.GONE
+            setOnClickListener {
+                handler.removeCallbacks(hideNotifRunnable)
+                hideNotifRunnable.run()
+            }
+        }
+        notifTitleText = TextView(this).apply {
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#00E5A0"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        notifBodyText = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
+        }
+        notifBannerView.addView(notifTitleText)
+        notifBannerView.addView(notifBodyText)
+
+        // 3. Expanded Modular Game Turbo Panel (Scrollable for landscape safety)
+        panelScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            isVerticalScrollBarEnabled = false
+        }
         panelView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(14))
-            visibility = View.GONE
         }
+        panelScroll.addView(panelView, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        // Panel Header (draggable handle)
+        // Panel Header (draggable)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -204,20 +393,32 @@ class IslandService : Service() {
         attachDragAndTap(header, allowTapToggle = false)
         panelView.addView(header)
 
-        // 3 Quick Game Slots
-        gameRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        panelView.addView(gameRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        // Module: FPS / Ping / Network Speed
+        perfSection = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        fpsBadge = metricCard("60 FPS")
+        pingBadge = metricCard("-- ms")
+        netBadge = metricCard("0 KB/s")
+        perfSection.addView(fpsBadge, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        perfSection.addView(pingBadge, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        perfSection.addView(netBadge, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        panelView.addView(perfSection, lpTop(9))
 
-        // Music Bar
-        val musicBox = LinearLayout(this).apply {
+        // Module: 3 Quick Games
+        gameRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        panelView.addView(gameRow, lpTop(9))
+
+        // Module: Music Bar
+        musicBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = roundBg("#161C26", 14, "#242E40", 1)
             setPadding(dp(10), dp(7), dp(8), dp(7))
         }
         trackTitleText = TextView(this).apply {
-            text = "Nhạc hệ thống"
-            textSize = 12f
+            text = "Điều khiển nhạc ngoài"
+            textSize = 11.5f
             setTextColor(Color.WHITE)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -229,16 +430,16 @@ class IslandService : Service() {
         musicBox.addView(prevBtn)
         musicBox.addView(playPauseBtn)
         musicBox.addView(nextBtn)
-        panelView.addView(musicBox, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        panelView.addView(musicBox, lpTop(9))
 
-        // Volume Slider
-        val volRow = LinearLayout(this).apply {
+        // Module: Volume Slider
+        volRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         volRow.addView(TextView(this).apply {
             text = "🔊"
-            textSize = 13f
+            textSize = 12f
             setPadding(0, 0, dp(6), 0)
         })
         volumeSeek = SeekBar(this).apply {
@@ -253,27 +454,84 @@ class IslandService : Service() {
             })
         }
         volRow.addView(volumeSeek, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        panelView.addView(volRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        panelView.addView(volRow, lpTop(7))
 
-        // 4 Quick Feature Toggles
-        val toolsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        dndBtn = toolChip("DND") { toggleDnd() }
-        crosshairBtn = toolChip("Tâm ảo") { toggleCrosshair() }
-        timerBtn = toolChip("Giờ chơi") { toggleTimer() }
-        val appBtn = toolChip("Cài đặt") { openMainApp() }
-
-        listOf(dndBtn, crosshairBtn, timerBtn, appBtn).forEachIndexed { i, btn ->
-            toolsRow.addView(btn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
-                if (i < 3) marginEnd = dp(6)
+        // Module: Brightness Slider
+        brightRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        brightRow.addView(TextView(this).apply {
+            text = "☀"
+            textSize = 13f
+            setTextColor(Color.parseColor("#FBBF24"))
+            setPadding(dp(2), 0, dp(8), 0)
+        })
+        brightSeek = SeekBar(this).apply {
+            max = 245
+            progress = readSystemBrightness() - 10
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) applyBrightness(p + 10)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {
+                    if (!Settings.System.canWrite(this@IslandService)) {
+                        Toast.makeText(this@IslandService, "Cấp quyền Chỉnh sửa cài đặt để kéo độ sáng", Toast.LENGTH_SHORT).show()
+                        startActivity(
+                            Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName"))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                }
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
-        panelView.addView(toolsRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        brightRow.addView(brightSeek, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        panelView.addView(brightRow, lpTop(5))
+
+        // Module: Quick Tools Grid (dynamically populated from enabled Prefs!)
+        toolsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panelView.addView(toolsContainer, lpTop(8))
+
+        // Module: Countdown Quick Presets (shown when Timer module is enabled)
+        countdownRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        countdownRow.addView(TextView(this).apply {
+            text = "Đếm ngược:"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#7D889B"))
+            setPadding(0, 0, dp(6), 0)
+        })
+        listOf("60s" to 60, "90s" to 90, "3p" to 180, "Hủy" to 0).forEachIndexed { idx, (label, sec) ->
+            val btn = TextView(this).apply {
+                text = label
+                textSize = 10.5f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor(if (sec == 0) "#FF4D6A" else "#CBD5E1"))
+                background = roundBg("#161C26", 8, "#242E40", 1)
+                setPadding(dp(8), dp(5), dp(8), dp(5))
+                setOnClickListener {
+                    countdownRemaining = sec
+                    updateLiveLabels()
+                    if (sec > 0) Toast.makeText(this@IslandService, "Đặt đếm ngược $label", Toast.LENGTH_SHORT).show()
+                }
+            }
+            countdownRow.addView(btn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                if (idx < 3) marginEnd = dp(5)
+            })
+        }
+        panelView.addView(countdownRow, lpTop(7))
 
         rootView.addView(pillView, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-        rootView.addView(panelView, FrameLayout.LayoutParams(dp(304), WRAP_CONTENT))
+        rootView.addView(notifBannerView, FrameLayout.LayoutParams(dp(268), WRAP_CONTENT))
+        rootView.addView(panelScroll, FrameLayout.LayoutParams(dp(312), WRAP_CONTENT))
+        updatePanelMaxHeight()
 
         val screenW = resources.displayMetrics.widthPixels
-        savedPillX = (screenW - dp(148)) / 2
+        savedPillX = (screenW - dp(164)) / 2
         islandParams = WindowManager.LayoutParams(
             WRAP_CONTENT,
             WRAP_CONTENT,
@@ -291,28 +549,141 @@ class IslandService : Service() {
         wm.addView(rootView, islandParams)
     }
 
+    private fun updatePanelMaxHeight() {
+        val maxH = (resources.displayMetrics.heightPixels * 0.78f).toInt().coerceAtLeast(dp(220))
+        val lp = panelScroll.layoutParams as? FrameLayout.LayoutParams ?: return
+        lp.height = WRAP_CONTENT
+        panelScroll.layoutParams = lp
+        panelScroll.post {
+            if (panelScroll.height > maxH) {
+                lp.height = maxH
+                panelScroll.layoutParams = lp
+            }
+        }
+    }
+
     private fun reloadData() {
         applyThemeStyle()
+        applyModularVisibility()
         renderQuickGames()
+        rebuildToolsGrid()
+
         val newTracks = Prefs.getTracks(this)
         if (newTracks != tracks) {
             tracks = newTracks
             if (trackIndex >= tracks.size) trackIndex = 0
             if (tracks.isEmpty()) releasePlayer()
         }
+        if (crosshairView != null) {
+            removeCrosshair()
+            if (Prefs.isFeatureEnabled(this, Prefs.FEAT_CROSSHAIR)) showCrosshair()
+        }
+        if (!Prefs.isFeatureEnabled(this, Prefs.FEAT_AUTOCLICK) && autoClicker.isVisible) {
+            autoClicker.hide()
+        }
+        if (!Prefs.isFeatureEnabled(this, Prefs.FEAT_ANTIAFK) && antiAfkEnabled) {
+            disableAntiAfk()
+        }
         updateMusicUi()
         updateToolButtons()
+        updateLiveLabels()
+        scheduleAutoFade()
+    }
+
+    private fun applyModularVisibility() {
+        perfSection.visibility = vis(Prefs.isFeatureEnabled(this, Prefs.FEAT_STATS))
+        gameRow.visibility = vis(Prefs.isFeatureEnabled(this, Prefs.FEAT_GAMES))
+        musicBox.visibility = vis(Prefs.isFeatureEnabled(this, Prefs.FEAT_MUSIC))
+        volRow.visibility = vis(Prefs.isFeatureEnabled(this, Prefs.FEAT_VOLUME))
+        brightRow.visibility = vis(Prefs.isFeatureEnabled(this, Prefs.FEAT_BRIGHTNESS))
+        countdownRow.visibility = vis(Prefs.isFeatureEnabled(this, Prefs.FEAT_TIMER))
+    }
+
+    private fun rebuildToolsGrid() {
+        toolsContainer.removeAllViews()
+        autoClickChip = null
+        antiAfkChip = null
+        blackoutChip = null
+        crosshairChip = null
+        dndChip = null
+        timerChip = null
+
+        val items = mutableListOf<TextView>()
+        if (Prefs.isFeatureEnabled(this, Prefs.FEAT_AUTOCLICK)) {
+            autoClickChip = toolChip("Auto Click") {
+                if (autoClicker.isVisible) autoClicker.hide() else autoClicker.show()
+                if (isExpanded) toggleExpand()
+            }.also { items.add(it) }
+        }
+        if (Prefs.isFeatureEnabled(this, Prefs.FEAT_ANTIAFK)) {
+            antiAfkChip = toolChip("Chống văng") { toggleAntiAfk() }.also { items.add(it) }
+        }
+        if (Prefs.isFeatureEnabled(this, Prefs.FEAT_BLACKOUT)) {
+            blackoutChip = toolChip("Màn đen") { showBlackout() }.also { items.add(it) }
+        }
+        if (Prefs.isFeatureEnabled(this, Prefs.FEAT_CROSSHAIR)) {
+            crosshairChip = toolChip("Tâm Pro") { toggleCrosshair() }.also { items.add(it) }
+        }
+        if (Prefs.isFeatureEnabled(this, Prefs.FEAT_DND)) {
+            dndChip = toolChip("DND") { toggleDnd() }.also { items.add(it) }
+        }
+        if (Prefs.isFeatureEnabled(this, Prefs.FEAT_TIMER)) {
+            timerChip = toolChip("Giờ chơi") { toggleTimer() }.also { items.add(it) }
+        }
+        items.add(toolChip("Cài đặt") { openMainApp() })
+
+        val perRow = 3
+        items.chunked(perRow).forEachIndexed { rIdx, rowItems ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            rowItems.forEachIndexed { cIdx, btn ->
+                row.addView(btn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                    if (cIdx < rowItems.lastIndex) marginEnd = dp(6)
+                })
+            }
+            toolsContainer.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                if (rIdx > 0) topMargin = dp(6)
+            })
+        }
     }
 
     private fun applyThemeStyle() {
         val cyber = Prefs.getTheme(this) == Prefs.THEME_CYBER
-        if (cyber) {
-            pillView.background = roundBg("#0B1117", 24, "#00E5A0", 1)
-            panelView.background = roundBg("#0B1117", 22, "#00E5A0", 1)
-        } else {
-            pillView.background = roundBg("#050608", 24, "#232833", 1)
-            panelView.background = roundBg("#090B0F", 26, "#232833", 1)
+        val danger = lastTemp >= 42f || (lastBat in 1..15)
+        val borderColor = when {
+            danger -> "#FF4D6A"
+            isCharging -> "#38BDF8"
+            cyber -> "#00E5A0"
+            else -> "#232833"
         }
+        val pillBg = if (cyber) "#0B1117" else "#050608"
+        val panelBg = if (cyber) "#0B1117" else "#090B0F"
+
+        pillView.background = roundBg(pillBg, 24, borderColor, 1)
+        notifBannerView.background = roundBg(panelBg, 20, borderColor, 1)
+        panelScroll.background = roundBg(panelBg, if (cyber) 20 else 26, borderColor, 1)
+        pillIndicator.background = circleBg(
+            when {
+                danger -> "#FF4D6A"
+                isCharging -> "#38BDF8"
+                antiAfkEnabled -> "#A855F7"
+                else -> "#00E5A0"
+            }
+        )
+    }
+
+    private fun showIslandNotification(ev: IslandNotifEvent) {
+        if (isExpanded) return
+        handler.removeCallbacks(fadeRunnable)
+        handler.removeCallbacks(hideNotifRunnable)
+        pillView.alpha = 1f
+        notifTitleText.text = "${ev.appLabel} • ${ev.title}"
+        notifBodyText.text = ev.text.ifEmpty { "Tin nhắn mới" }
+
+        TransitionManager.beginDelayedTransition(rootView, AutoTransition().apply { duration = 200 })
+        pillView.visibility = View.GONE
+        notifBannerView.visibility = View.VISIBLE
+        clampPosition()
+        handler.postDelayed(hideNotifRunnable, 3500)
     }
 
     private fun renderQuickGames() {
@@ -345,10 +716,10 @@ class IslandService : Service() {
                 label.text = "Chọn ${slot + 1}"
                 label.setTextColor(Color.parseColor("#6B768A"))
             }
-            card.addView(icon, LinearLayout.LayoutParams(dp(30), dp(30)))
+            card.addView(icon, LinearLayout.LayoutParams(dp(28), dp(28)))
             card.addView(label, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             gameRow.addView(card, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
-                if (slot < 2) marginEnd = dp(8)
+                if (slot < 2) marginEnd = dp(7)
             })
         }
     }
@@ -371,23 +742,63 @@ class IslandService : Service() {
 
     private fun toggleExpand() {
         val screenW = resources.displayMetrics.widthPixels
+        handler.removeCallbacks(fadeRunnable)
+        handler.removeCallbacks(hideNotifRunnable)
+        pillView.alpha = 1f
+        notifBannerView.visibility = View.GONE
+
         TransitionManager.beginDelayedTransition(rootView, AutoTransition().apply { duration = 180 })
         isExpanded = !isExpanded
 
         if (isExpanded) {
             savedPillX = islandParams.x
             volumeSeek.progress = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            brightSeek.progress = (readSystemBrightness() - 10).coerceIn(0, 245)
             updateToolButtons()
             pillView.visibility = View.GONE
-            panelView.visibility = View.VISIBLE
-            val maxX = (screenW - dp(312)).coerceAtLeast(dp(6))
+            panelScroll.visibility = View.VISIBLE
+            updatePanelMaxHeight()
+            val maxX = (screenW - dp(318)).coerceAtLeast(dp(6))
             islandParams.x = islandParams.x.coerceIn(dp(6), maxX)
         } else {
-            panelView.visibility = View.GONE
+            panelScroll.visibility = View.GONE
             pillView.visibility = View.VISIBLE
-            islandParams.x = savedPillX.coerceIn(0, (screenW - dp(140)).coerceAtLeast(0))
+            islandParams.x = savedPillX.coerceIn(0, (screenW - dp(148)).coerceAtLeast(0))
+            scheduleAutoFade()
         }
         runCatching { wm.updateViewLayout(rootView, islandParams) }
+    }
+
+    private fun scheduleAutoFade() {
+        handler.removeCallbacks(fadeRunnable)
+        pillView.animate().cancel()
+        pillView.alpha = 1f
+        if (!isExpanded && Prefs.isAutoFade(this)) {
+            handler.postDelayed(fadeRunnable, 5000)
+        }
+    }
+
+    private fun snapToNearestEdge() {
+        if (!Prefs.isEdgeSnap(this) || isExpanded) return
+        val screenW = resources.displayMetrics.widthPixels
+        val pillW = rootView.width.coerceAtLeast(dp(130))
+        val maxX = (screenW - pillW).coerceAtLeast(0)
+        val center = islandParams.x + pillW / 2
+        val targetX = when {
+            islandParams.y < dp(56) && abs(center - screenW / 2) < screenW * 0.22f -> (screenW - pillW) / 2
+            center < screenW / 2 -> dp(6)
+            else -> (maxX - dp(6)).coerceAtLeast(0)
+        }
+        ValueAnimator.ofInt(islandParams.x, targetX).apply {
+            duration = 220
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                if (!isRunning) return@addUpdateListener
+                islandParams.x = anim.animatedValue as Int
+                runCatching { wm.updateViewLayout(rootView, islandParams) }
+            }
+            start()
+        }
     }
 
     private fun attachDragAndTap(target: View, allowTapToggle: Boolean) {
@@ -401,6 +812,8 @@ class IslandService : Service() {
         target.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    handler.removeCallbacks(fadeRunnable)
+                    pillView.alpha = 1f
                     downRawX = ev.rawX
                     downRawY = ev.rawY
                     startX = islandParams.x
@@ -413,7 +826,7 @@ class IslandService : Service() {
                     val dy = (ev.rawY - downRawY).toInt()
                     if (!dragging && (abs(dx) > slop || abs(dy) > slop)) dragging = true
                     if (dragging) {
-                        val w = if (isExpanded) dp(304) else rootView.width.coerceAtLeast(dp(120))
+                        val w = if (isExpanded) dp(312) else rootView.width.coerceAtLeast(dp(120))
                         val h = rootView.height.coerceAtLeast(dp(36))
                         val maxX = (resources.displayMetrics.widthPixels - w).coerceAtLeast(0)
                         val maxY = (resources.displayMetrics.heightPixels - h).coerceAtLeast(0)
@@ -424,7 +837,14 @@ class IslandService : Service() {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!dragging && allowTapToggle) toggleExpand()
+                    if (!dragging && allowTapToggle) {
+                        toggleExpand()
+                    } else if (dragging) {
+                        snapToNearestEdge()
+                        scheduleAutoFade()
+                    } else {
+                        scheduleAutoFade()
+                    }
                     true
                 }
                 else -> false
@@ -433,7 +853,11 @@ class IslandService : Service() {
     }
 
     private fun clampPosition() {
-        val w = if (isExpanded) dp(304) else dp(148)
+        val w = when {
+            isExpanded -> dp(312)
+            notifBannerView.visibility == View.VISIBLE -> dp(268)
+            else -> dp(148)
+        }
         val maxX = (resources.displayMetrics.widthPixels - w).coerceAtLeast(0)
         val maxY = (resources.displayMetrics.heightPixels - dp(80)).coerceAtLeast(0)
         islandParams.x = islandParams.x.coerceIn(0, maxX)
@@ -441,14 +865,34 @@ class IslandService : Service() {
         runCatching { wm.updateViewLayout(rootView, islandParams) }
     }
 
-    // --- System Stats ---
-    private var lastBat = 0
-    private var lastTemp = 0f
+    // --- System Stats, Ping, FPS, Network ---
+    private fun updateNetworkSpeed() {
+        val rx = TrafficStats.getTotalRxBytes()
+        val tx = TrafficStats.getTotalTxBytes()
+        val now = SystemClock.elapsedRealtime()
+        if (rx != TrafficStats.UNSUPPORTED.toLong() && tx != TrafficStats.UNSUPPORTED.toLong()) {
+            val total = rx + tx
+            if (lastRxTxBytes >= 0L && now > lastNetCheckMs) {
+                val deltaBytes = (total - lastRxTxBytes).coerceAtLeast(0L)
+                val sec = (now - lastNetCheckMs) / 1000.0
+                val bps = deltaBytes / sec
+                currentNetText = if (bps >= 1024.0 * 1024.0) {
+                    String.format(Locale.US, "%.1f MB/s", bps / (1024.0 * 1024.0))
+                } else {
+                    String.format(Locale.US, "%d KB/s", (bps / 1024.0).toInt())
+                }
+            }
+            lastRxTxBytes = total
+            lastNetCheckMs = now
+        }
+    }
 
     private fun updateSystemStats() {
         val batIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = batIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = batIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val status = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
         lastBat = if (level >= 0 && scale > 0) (level * 100) / scale else 0
         lastTemp = (batIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10f
 
@@ -456,16 +900,240 @@ class IslandService : Service() {
         actManager.getMemoryInfo(mem)
         val freeGb = mem.availMem / (1024.0 * 1024.0 * 1024.0)
 
-        panelStatsText.text = String.format(Locale.US, "Pin %d%% • %.1f°C • RAM %.1fG", lastBat, lastTemp, freeGb)
-        updatePillSummary()
+        val chargeIcon = if (isCharging) "⚡" else ""
+        panelStatsText.text = String.format(Locale.US, "%sPin %d%% • %.1f°C • RAM %.1fG", chargeIcon, lastBat, lastTemp, freeGb)
+        applyThemeStyle()
+        updateLiveLabels()
     }
 
-    private fun updatePillSummary() {
+    private fun updateLiveLabels() {
+        fpsBadge.text = "$currentFps FPS"
+        fpsBadge.setTextColor(
+            Color.parseColor(
+                when {
+                    currentFps >= 50 -> "#00E5A0"
+                    currentFps >= 30 -> "#FBBF24"
+                    else -> "#FF4D6A"
+                }
+            )
+        )
+        pingBadge.text = if (currentPingMs > 0) "${currentPingMs}ms" else "--ms"
+        pingBadge.setTextColor(
+            Color.parseColor(
+                when {
+                    currentPingMs <= 0 -> "#94A3B8"
+                    currentPingMs < 60 -> "#00E5A0"
+                    currentPingMs < 130 -> "#FBBF24"
+                    else -> "#FF4D6A"
+                }
+            )
+        )
+        netBadge.text = currentNetText
+
+        val anyMusicPlaying = isLocalMusicPlaying || IslandNotificationListener.isExternalMediaPlaying(this)
+        equalizerView.visibility = if (anyMusicPlaying && Prefs.isFeatureEnabled(this, Prefs.FEAT_MUSIC)) View.VISIBLE else View.GONE
+        if (tracks.isEmpty()) {
+            val extTitle = IslandNotificationListener.getActiveMediaTitle(this)
+            trackTitleText.text = extTitle ?: "Điều khiển nhạc ngoài"
+        }
+
         val parts = mutableListOf<String>()
-        if (isMusicPlaying) parts.add("♪")
-        if (timerRunning) parts.add(String.format(Locale.US, "%02d:%02d", timerSeconds / 60, timerSeconds % 60))
-        parts.add("$lastBat% • ${lastTemp.toInt()}°C")
-        pillText.text = parts.joinToString("  ")
+        val sig = Prefs.getSignature(this)
+        if (sig.isNotEmpty() && !timerRunning && countdownRemaining <= 0) parts.add(sig)
+        if (countdownRemaining > 0) {
+            parts.add("⏳" + String.format(Locale.US, "%02d:%02d", countdownRemaining / 60, countdownRemaining % 60))
+        } else if (timerRunning) {
+            parts.add(String.format(Locale.US, "%02d:%02d", timerSeconds / 60, timerSeconds % 60))
+        }
+        if (Prefs.isFeatureEnabled(this, Prefs.FEAT_STATS)) {
+            parts.add("${currentFps}fps")
+            if (currentPingMs > 0) parts.add("${currentPingMs}ms")
+        } else {
+            parts.add("${if (isCharging) "⚡" else ""}$lastBat%")
+        }
+        if (antiAfkEnabled) parts.add("AFK")
+        pillText.text = parts.joinToString(" • ")
+    }
+
+    // --- Brightness ---
+    private fun readSystemBrightness(): Int {
+        return runCatching {
+            Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+        }.getOrDefault(128).coerceIn(10, 255)
+    }
+
+    private fun applyBrightness(value: Int) {
+        if (!Settings.System.canWrite(this)) return
+        runCatching {
+            Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+            Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, value.coerceIn(10, 255))
+        }
+    }
+
+    // --- Anti-AFK (Treo game chống văng) ---
+    private fun toggleAntiAfk() {
+        if (antiAfkEnabled) {
+            disableAntiAfk()
+            Toast.makeText(this, "Đã tắt Treo game chống văng", Toast.LENGTH_SHORT).show()
+        } else {
+            enableAntiAfk()
+        }
+        updateToolButtons()
+        applyThemeStyle()
+        updateLiveLabels()
+    }
+
+    private fun enableAntiAfk() {
+        antiAfkEnabled = true
+        antiAfkCountdown = Prefs.getAntiAfkIntervalSec(this)
+        islandParams.flags = islandParams.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        runCatching { wm.updateViewLayout(rootView, islandParams) }
+        runCatching {
+            if (antiAfkWakeLock == null) {
+                antiAfkWakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TurboIsland::AntiAfk")
+            }
+            if (antiAfkWakeLock?.isHeld == false) antiAfkWakeLock?.acquire(6 * 60 * 60 * 1000L)
+        }
+        val msg = if (TurboAccessibilityService.isConnected) {
+            "Bật chống văng: giữ màn hình + tự chạm mỗi ${antiAfkCountdown}s"
+        } else {
+            "Bật chống văng (giữ màn hình). Bật Trợ năng để tự chạm chống kick AFK"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    }
+
+    private fun disableAntiAfk() {
+        antiAfkEnabled = false
+        if (::rootView.isInitialized && ::islandParams.isInitialized) {
+            islandParams.flags = islandParams.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+            runCatching { wm.updateViewLayout(rootView, islandParams) }
+        }
+        runCatching {
+            if (antiAfkWakeLock?.isHeld == true) antiAfkWakeLock?.release()
+        }
+        antiAfkWakeLock = null
+    }
+
+    private fun performAntiAfkPulse() {
+        if (!TurboAccessibilityService.isConnected) return
+        if (blackoutView != null) {
+            // Temporarily make blackout pass-through so the anti-AFK tap reaches the game underneath
+            val bv = blackoutView ?: return
+            val lp = bv.layoutParams as? WindowManager.LayoutParams ?: return
+            lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            runCatching { wm.updateViewLayout(bv, lp) }
+            handler.postDelayed({
+                dispatchSafeAfkTap()
+                handler.postDelayed({
+                    if (blackoutView != null) {
+                        lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                        runCatching { wm.updateViewLayout(bv, lp) }
+                    }
+                }, 90)
+            }, 40)
+        } else {
+            dispatchSafeAfkTap()
+        }
+    }
+
+    private fun dispatchSafeAfkTap() {
+        val target = autoClicker.getPrimaryTargetCenter()
+        val x = target?.first ?: (resources.displayMetrics.widthPixels * 0.5f)
+        val y = target?.second ?: (resources.displayMetrics.heightPixels * 0.88f)
+        TurboAccessibilityService.performTap(x, y, 25L)
+    }
+
+    // --- AFK Blackout Overlay ---
+    private fun showBlackout() {
+        if (blackoutView != null) return
+        if (isExpanded) toggleExpand()
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        val holder = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+        val clock = TextView(this).apply {
+            textSize = 36f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#334155"))
+            gravity = Gravity.CENTER
+        }
+        val info = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#475569"))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(20))
+        }
+        val unlockPill = TextView(this).apply {
+            text = "Chạm 2 lần để mở màn hình"
+            textSize = 12f
+            setTextColor(Color.parseColor("#64748B"))
+            background = roundBg("#0F131A", 20, "#1E293B", 1)
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+        }
+        holder.addView(clock)
+        holder.addView(info)
+        holder.addView(unlockPill)
+        root.addView(holder, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+
+        root.setOnClickListener {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastBlackoutTap < 450L) {
+                removeBlackout()
+            } else {
+                lastBlackoutTap = now
+            }
+        }
+
+        val lp = WindowManager.LayoutParams(
+            MATCH_PARENT,
+            MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.OPAQUE
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        wm.addView(root, lp)
+        blackoutView = root
+        blackoutClockText = clock
+        blackoutInfoText = info
+        blackoutHolder = holder
+        updateBlackoutInfo()
+        updateToolButtons()
+    }
+
+    private fun updateBlackoutInfo() {
+        val cal = java.util.Calendar.getInstance()
+        blackoutClockText?.text = String.format(
+            Locale.US, "%02d:%02d",
+            cal.get(java.util.Calendar.HOUR_OF_DAY),
+            cal.get(java.util.Calendar.MINUTE)
+        )
+        val afkState = if (antiAfkEnabled) " • Chống văng BẬT" else ""
+        blackoutInfoText?.text = "Pin $lastBat% • ${lastTemp.toInt()}°C$afkState"
+        if (tickCount % 30 == 0) {
+            // Subtle OLED burn-in drift
+            val shift = ((tickCount / 30) % 3 - 1) * dp(18)
+            blackoutHolder?.translationY = shift.toFloat()
+        }
+    }
+
+    private fun removeBlackout() {
+        blackoutView?.let { runCatching { wm.removeView(it) } }
+        blackoutView = null
+        blackoutClockText = null
+        blackoutInfoText = null
+        blackoutHolder = null
+        if (::rootView.isInitialized) updateToolButtons()
     }
 
     // --- Music Engine ---
@@ -480,11 +1148,11 @@ class IslandService : Service() {
             playTrack(trackIndex)
         } else if (mp.isPlaying) {
             mp.pause()
-            isMusicPlaying = false
+            isLocalMusicPlaying = false
             updateMusicUi()
         } else {
             mp.start()
-            isMusicPlaying = true
+            isLocalMusicPlaying = true
             updateMusicUi()
         }
     }
@@ -521,12 +1189,12 @@ class IslandService : Service() {
                 setDataSource(this@IslandService, Uri.parse(item.uri))
                 setOnPreparedListener {
                     it.start()
-                    isMusicPlaying = true
+                    isLocalMusicPlaying = true
                     updateMusicUi()
                 }
                 setOnCompletionListener { nextTrack() }
                 setOnErrorListener { _, _, _ ->
-                    isMusicPlaying = false
+                    isLocalMusicPlaying = false
                     updateMusicUi()
                     true
                 }
@@ -544,7 +1212,7 @@ class IslandService : Service() {
         runCatching { mediaPlayer?.stop() }
         runCatching { mediaPlayer?.release() }
         mediaPlayer = null
-        isMusicPlaying = false
+        isLocalMusicPlaying = false
     }
 
     private fun dispatchExternalMedia(keyCode: Int) {
@@ -555,16 +1223,16 @@ class IslandService : Service() {
 
     private fun updateMusicUi() {
         if (tracks.isEmpty()) {
-            trackTitleText.text = "Điều khiển nhạc ngoài"
+            trackTitleText.text = IslandNotificationListener.getActiveMediaTitle(this) ?: "Điều khiển nhạc ngoài"
             playPauseBtn.text = "⏯"
         } else {
             trackTitleText.text = tracks.getOrNull(trackIndex)?.name ?: "Track"
-            playPauseBtn.text = if (isMusicPlaying) "⏸" else "▶"
+            playPauseBtn.text = if (isLocalMusicPlaying) "⏸" else "▶"
         }
-        updatePillSummary()
+        updateLiveLabels()
     }
 
-    // --- Quick Toggles ---
+    // --- DND, Crosshair Pro, Timer ---
     private fun toggleDnd() {
         if (!notifManager.isNotificationPolicyAccessGranted) {
             if (isExpanded) toggleExpand()
@@ -580,23 +1248,33 @@ class IslandService : Service() {
     }
 
     private fun toggleCrosshair() {
-        if (crosshairView != null) {
-            removeCrosshair()
-        } else {
-            val view = CrosshairView(this)
-            val lp = WindowManager.LayoutParams(
-                dp(32),
-                dp(32),
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-            ).apply { gravity = Gravity.CENTER }
-            wm.addView(view, lp)
-            crosshairView = view
-        }
+        if (crosshairView != null) removeCrosshair() else showCrosshair()
         updateToolButtons()
+    }
+
+    private fun showCrosshair() {
+        val style = Prefs.getCrosshairStyle(this)
+        val color = Prefs.CROSSHAIR_COLORS[Prefs.getCrosshairColorIdx(this)]
+        val sizePx = dp(Prefs.getCrosshairSizeDp(this))
+        val ox = Prefs.getCrosshairOffsetX(this)
+        val oy = Prefs.getCrosshairOffsetY(this)
+
+        val view = CrosshairView(this, style, color)
+        val lp = WindowManager.LayoutParams(
+            sizePx,
+            sizePx,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.CENTER
+            x = ox
+            y = oy
+        }
+        wm.addView(view, lp)
+        crosshairView = view
     }
 
     private fun removeCrosshair() {
@@ -608,17 +1286,33 @@ class IslandService : Service() {
         timerRunning = !timerRunning
         if (timerRunning) timerSeconds = 0
         updateToolButtons()
-        updatePillSummary()
+        updateLiveLabels()
+    }
+
+    private fun vibrateAlert() {
+        runCatching {
+            val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (getSystemService(VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(VIBRATOR_SERVICE) as Vibrator
+            }
+            vib.vibrate(VibrationEffect.createOneShot(250, VibrationEffect.DEFAULT_AMPLITUDE))
+        }
     }
 
     private fun updateToolButtons() {
         val dndOn = notifManager.isNotificationPolicyAccessGranted &&
             notifManager.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
-        styleToolChip(dndBtn, dndOn)
-        styleToolChip(crosshairBtn, crosshairView != null)
-        styleToolChip(timerBtn, timerRunning)
+        autoClickChip?.let { styleToolChip(it, autoClicker.isVisible) }
+        antiAfkChip?.let { styleToolChip(it, antiAfkEnabled) }
+        blackoutChip?.let { styleToolChip(it, blackoutView != null) }
+        crosshairChip?.let { styleToolChip(it, crosshairView != null) }
+        dndChip?.let { styleToolChip(it, dndOn) }
+        timerChip?.let { styleToolChip(it, timerRunning || countdownRemaining > 0) }
     }
 
+    // --- UI Helpers ---
     private fun styleToolChip(view: TextView, active: Boolean) {
         view.background = roundBg(
             if (active) "#0F2B22" else "#161C26",
@@ -627,6 +1321,16 @@ class IslandService : Service() {
             1
         )
         view.setTextColor(if (active) Color.parseColor("#00E5A0") else Color.parseColor("#CBD5E1"))
+    }
+
+    private fun metricCard(initial: String) = TextView(this).apply {
+        text = initial
+        textSize = 11f
+        setTypeface(null, Typeface.BOLD)
+        gravity = Gravity.CENTER
+        setTextColor(Color.WHITE)
+        background = roundBg("#161C26", 10, "#242E40", 1)
+        setPadding(dp(4), dp(6), dp(4), dp(6))
     }
 
     private fun actionIconBtn(symbol: String, color: String, onClick: () -> Unit) = TextView(this).apply {
@@ -648,7 +1352,7 @@ class IslandService : Service() {
 
     private fun toolChip(label: String, onClick: () -> Unit) = TextView(this).apply {
         text = label
-        textSize = 11f
+        textSize = 10.5f
         setTypeface(null, Typeface.BOLD)
         gravity = Gravity.CENTER
         setTextColor(Color.parseColor("#CBD5E1"))
@@ -663,31 +1367,99 @@ class IslandService : Service() {
         if (strokeDp > 0) setStroke(dp(strokeDp), Color.parseColor(stroke))
     }
 
+    private fun circleBg(fill: String) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(Color.parseColor(fill))
+    }
+
+    private fun lpTop(topDp: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+        topMargin = dp(topDp)
+    }
+
+    private fun vis(show: Boolean) = if (show) View.VISIBLE else View.GONE
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    private class CrosshairView(ctx: Context) : View(ctx) {
+    // Animated Music Equalizer Bars
+    private class EqualizerView(ctx: Context) : View(ctx) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#00E5A0")
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = 3f
+        }
+        private var phase = 0f
+
+        override fun onDraw(canvas: Canvas) {
+            if (visibility != VISIBLE) return
+            phase += 0.32f
+            val h = height.toFloat()
+            val w = width.toFloat()
+            val xs = floatArrayOf(w * 0.2f, w * 0.5f, w * 0.8f)
+            val offsets = floatArrayOf(0f, 1.8f, 3.6f)
+            for (i in 0..2) {
+                val ratio = 0.25f + 0.7f * ((kotlin.math.sin((phase + offsets[i]).toDouble()).toFloat() + 1f) / 2f)
+                val top = h * (1f - ratio)
+                canvas.drawLine(xs[i], top, xs[i], h, paint)
+            }
+            postInvalidateDelayed(90)
+        }
+    }
+
+    // Pro Customizable Crosshair
+    private class CrosshairView(
+        ctx: Context,
+        private val style: Int,
+        color: Int
+    ) : View(ctx) {
         private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(180, 0, 0, 0)
+            this.color = Color.argb(180, 0, 0, 0)
             strokeWidth = 5f
             strokeCap = Paint.Cap.ROUND
+            this.style = Paint.Style.STROKE
         }
         private val inner = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#00E5A0")
-            strokeWidth = 2.5f
+            this.color = color
+            strokeWidth = 2.4f
             strokeCap = Paint.Cap.ROUND
+            this.style = Paint.Style.STROKE
+        }
+        private val dotFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            this.style = Paint.Style.FILL
         }
 
         override fun onDraw(canvas: Canvas) {
             val cx = width / 2f
             val cy = height / 2f
-            val gap = width * 0.14f
-            val len = width * 0.42f
-            listOf(outline, inner).forEach { p ->
-                canvas.drawLine(cx - len, cy, cx - gap, cy, p)
-                canvas.drawLine(cx + gap, cy, cx + len, cy, p)
-                canvas.drawLine(cx, cy - len, cx, cy - gap, p)
-                canvas.drawLine(cx, cy + gap, cx, cy + len, p)
-                canvas.drawCircle(cx, cy, if (p == outline) 3.2f else 1.8f, p)
+            val gap = width * 0.16f
+            val len = width * 0.44f
+
+            when (style) {
+                Prefs.CROSSHAIR_DOT -> {
+                    canvas.drawCircle(cx, cy, width * 0.14f + 1.5f, outline)
+                    canvas.drawCircle(cx, cy, width * 0.14f, dotFill)
+                }
+                Prefs.CROSSHAIR_CIRCLE -> {
+                    canvas.drawCircle(cx, cy, width * 0.34f, outline)
+                    canvas.drawCircle(cx, cy, width * 0.34f, inner)
+                    canvas.drawCircle(cx, cy, 2.2f, dotFill)
+                }
+                Prefs.CROSSHAIR_CROSS -> {
+                    listOf(outline, inner).forEach { p ->
+                        canvas.drawLine(cx - len, cy, cx - gap, cy, p)
+                        canvas.drawLine(cx + gap, cy, cx + len, cy, p)
+                        canvas.drawLine(cx, cy - len, cx, cy - gap, p)
+                        canvas.drawLine(cx, cy + gap, cx, cy + len, p)
+                    }
+                }
+                else -> {
+                    listOf(outline, inner).forEach { p ->
+                        canvas.drawLine(cx - len, cy, cx - gap, cy, p)
+                        canvas.drawLine(cx + gap, cy, cx + len, cy, p)
+                        canvas.drawLine(cx, cy - len, cx, cy - gap, p)
+                        canvas.drawLine(cx, cy + gap, cx, cy + len, p)
+                    }
+                    canvas.drawCircle(cx, cy, 2.4f, dotFill)
+                }
             }
         }
     }

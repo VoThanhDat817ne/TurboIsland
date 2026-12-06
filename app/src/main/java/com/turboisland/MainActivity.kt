@@ -11,6 +11,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.TextUtils
@@ -29,13 +30,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var toggleBtn: TextView
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
+
     private lateinit var permOverlayBadge: TextView
     private lateinit var permNotifBadge: TextView
+    private lateinit var permAccessBadge: TextView
+    private lateinit var permNotifListenBadge: TextView
+    private lateinit var permWriteBadge: TextView
     private lateinit var permDndBadge: TextView
+    private lateinit var permBatteryBadge: TextView
+
     private lateinit var slotsRow: LinearLayout
     private lateinit var trackContainer: LinearLayout
     private lateinit var iosChip: TextView
     private lateinit var cyberChip: TextView
+    private lateinit var acSingleChip: TextView
+    private lateinit var acMultiChip: TextView
+    private lateinit var chStyleRow: LinearLayout
+    private lateinit var chColorRow: LinearLayout
 
     private val notifLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -63,7 +74,6 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
-
         IslandBus.onStateChanged = { runOnUiThread { updateToggleUi() } }
     }
 
@@ -74,6 +84,8 @@ class MainActivity : AppCompatActivity() {
         renderGameSlots()
         renderTracks()
         updateThemeChips()
+        updateAutoClickModeChips()
+        renderCrosshairSelectors()
     }
 
     override fun onDestroy() {
@@ -88,7 +100,7 @@ class MainActivity : AppCompatActivity() {
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(22), dp(18), dp(28))
+            setPadding(dp(16), dp(20), dp(16), dp(30))
         }
         scroll.addView(root, MATCH_PARENT, WRAP_CONTENT)
 
@@ -99,14 +111,14 @@ class MainActivity : AppCompatActivity() {
         }
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(TextView(this).apply {
-            text = "TurboIsland"
-            textSize = 24f
+            text = "TurboIsland v2"
+            textSize = 23f
             setTextColor(Color.WHITE)
             setTypeface(null, Typeface.BOLD)
         })
         titleCol.addView(TextView(this).apply {
-            text = "Game Turbo • Dynamic Island"
-            textSize = 12f
+            text = "Game Turbo • Auto Click • Dynamic Island"
+            textSize = 11.5f
             setTextColor(Color.parseColor("#7D889B"))
         })
         header.addView(titleCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -115,16 +127,14 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = cardBg("#141923", 20, "#232B3A", 1)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(11), dp(6), dp(11), dp(6))
         }
-        statusDot = View(this).apply {
-            background = circleBg("#5B6577")
-        }
+        statusDot = View(this).apply { background = circleBg("#5B6577") }
         statusLabel = TextView(this).apply {
             text = "Đang tắt"
-            textSize = 12f
+            textSize = 11.5f
             setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(dp(7), 0, 0, 0)
+            setPadding(dp(6), 0, 0, 0)
         }
         statusPill.addView(statusDot, LinearLayout.LayoutParams(dp(8), dp(8)))
         statusPill.addView(statusLabel)
@@ -136,72 +146,242 @@ class MainActivity : AppCompatActivity() {
             textSize = 15f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setPadding(dp(16), dp(15), dp(16), dp(15))
             setOnClickListener { handleMasterToggle() }
         }
-        root.addView(toggleBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 18))
+        root.addView(toggleBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 16))
 
-        // Section 1: Permissions
+        // 1. Modular Feature Selector
+        root.addView(sectionTitle("CHỌN CHỨC NĂNG HIỆN TRONG MENU"))
+        val featCard = cardContainer()
+        Prefs.ALL_FEATURES.forEachIndexed { idx, spec ->
+            if (idx > 0) featCard.addView(divider())
+            featCard.addView(switchRow(
+                spec.title,
+                spec.desc,
+                Prefs.isFeatureEnabled(this, spec.key)
+            ) { checked ->
+                Prefs.setFeatureEnabled(this, spec.key, checked)
+                notifyIslandRefresh()
+            })
+        }
+        root.addView(featCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+
+        // 2. Permissions
         root.addView(sectionTitle("QUYỀN HOẠT ĐỘNG"))
         val permCard = cardContainer()
         permOverlayBadge = addPermRow(permCard, "Hiển thị trên ứng dụng khác", "Bắt buộc để mở thanh đảo nổi") {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         }
         permCard.addView(divider())
-        permNotifBadge = addPermRow(permCard, "Thông báo dịch vụ nền", "Giữ tool không bị hệ thống tắt") {
+        permAccessBadge = addPermRow(permCard, "Trợ năng (Accessibility)", "Cho Auto Click, Chống văng & Tự bật theo game") {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+        permCard.addView(divider())
+        permNotifListenBadge = addPermRow(permCard, "Truy cập thông báo", "Cho tin nhắn nổi trên đảo & tên bài nhạc ngoài") {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }
+        permCard.addView(divider())
+        permNotifBadge = addPermRow(permCard, "Thông báo dịch vụ nền", "Giữ tool chạy ổn định trên Android 13+") {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
         permCard.addView(divider())
-        permDndBadge = addPermRow(permCard, "Không làm phiền (DND)", "Tùy chọn: chặn thông báo khi chơi") {
+        permWriteBadge = addPermRow(permCard, "Chỉnh sửa cài đặt hệ thống", "Cho thanh chỉnh độ sáng trong menu") {
+            startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
+        }
+        permCard.addView(divider())
+        permDndBadge = addPermRow(permCard, "Không làm phiền (DND)", "Chặn thông báo hệ thống khi chơi game") {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+        }
+        permCard.addView(divider())
+        permBatteryBadge = addPermRow(permCard, "Bỏ tối ưu hóa pin", "Giúp treo game lâu không bị hệ thống tắt") {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+            }.onFailure {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
         }
         root.addView(permCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
-        // Section 2: 3 Quick Games
-        root.addView(sectionTitle("3 GAME MỞ NHANH"))
+        // 3. 3 Quick Games + Auto-Launch
+        root.addView(sectionTitle("3 GAME MỞ NHANH & TỰ BẬT"))
         slotsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         root.addView(slotsRow, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
-        // Section 3: Theme Style
-        root.addView(sectionTitle("PHONG CÁCH ĐẢO NỔI"))
-        val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        iosChip = TextView(this).apply {
-            text = "iOS Dynamic"
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            setOnClickListener {
-                Prefs.setTheme(this@MainActivity, Prefs.THEME_IOS)
-                updateThemeChips()
-                notifyIslandRefresh()
-            }
+        val autoLaunchCard = cardContainer()
+        autoLaunchCard.addView(switchRow(
+            "Tự động bật khi vào game",
+            "Mở 1 trong 3 game trên là đảo tự hiện (cần bật Trợ năng)",
+            Prefs.isAutoLaunch(this)
+        ) { checked -> Prefs.setAutoLaunch(this, checked) })
+        root.addView(autoLaunchCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+
+        // 4. Auto Click & Anti-AFK Settings
+        root.addView(sectionTitle("CẤU HÌNH AUTO CLICK & CHỐNG VĂNG"))
+        val acCard = cardContainer()
+        val acModeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(6))
         }
-        cyberChip = TextView(this).apply {
-            text = "Cyber Turbo"
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            setOnClickListener {
-                Prefs.setTheme(this@MainActivity, Prefs.THEME_CYBER)
-                updateThemeChips()
-                notifyIslandRefresh()
-            }
+        acSingleChip = chipBtn("Click 1 điểm") {
+            Prefs.setAutoClickMode(this, Prefs.AC_MODE_SINGLE)
+            updateAutoClickModeChips()
+        }
+        acMultiChip = chipBtn("Click nhiều điểm") {
+            Prefs.setAutoClickMode(this, Prefs.AC_MODE_MULTI)
+            updateAutoClickModeChips()
+        }
+        acModeRow.addView(acSingleChip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        acModeRow.addView(acMultiChip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+        acCard.addView(acModeRow)
+        acCard.addView(divider())
+        acCard.addView(sliderRow(
+            "Tốc độ Auto Click",
+            min = 40,
+            max = 2000,
+            current = Prefs.getAutoClickIntervalMs(this).toInt(),
+            unit = "ms"
+        ) { v -> Prefs.setAutoClickIntervalMs(this, v.toLong()) })
+        acCard.addView(divider())
+        acCard.addView(sliderRow(
+            "Chu kỳ chạm chống văng AFK",
+            min = 10,
+            max = 180,
+            current = Prefs.getAntiAfkIntervalSec(this),
+            unit = "giây"
+        ) { v -> Prefs.setAntiAfkIntervalSec(this, v) })
+        root.addView(acCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+
+        // 5. Crosshair Pro Settings
+        root.addView(sectionTitle("TÂM NGẮM PRO"))
+        val chCard = cardContainer()
+        chStyleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(8))
+        }
+        chCard.addView(chStyleRow)
+        chColorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        chCard.addView(chColorRow)
+        chCard.addView(divider())
+        chCard.addView(sliderRow(
+            "Kích thước tâm",
+            min = 14,
+            max = 64,
+            current = Prefs.getCrosshairSizeDp(this),
+            unit = "dp"
+        ) { v ->
+            Prefs.setCrosshairSizeDp(this, v)
+            notifyIslandRefresh()
+        })
+        chCard.addView(sliderRow(
+            "Dịch ngang (X)",
+            min = -40,
+            max = 40,
+            current = Prefs.getCrosshairOffsetX(this),
+            unit = "px"
+        ) { v ->
+            Prefs.setCrosshairOffsetX(this, v)
+            notifyIslandRefresh()
+        })
+        chCard.addView(sliderRow(
+            "Dịch dọc (Y)",
+            min = -40,
+            max = 40,
+            current = Prefs.getCrosshairOffsetY(this),
+            unit = "px"
+        ) { v ->
+            Prefs.setCrosshairOffsetY(this, v)
+            notifyIslandRefresh()
+        })
+        root.addView(chCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+
+        // 6. Theme, Signature, Auto-Fade, Edge Snap
+        root.addView(sectionTitle("GIAO DIỆN & HÀNH VI ĐẢO NỔI"))
+        val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        iosChip = chipBtn("iOS Dynamic") {
+            Prefs.setTheme(this, Prefs.THEME_IOS)
+            updateThemeChips()
+            notifyIslandRefresh()
+        }
+        cyberChip = chipBtn("Cyber Turbo") {
+            Prefs.setTheme(this, Prefs.THEME_CYBER)
+            updateThemeChips()
+            notifyIslandRefresh()
         }
         themeRow.addView(iosChip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
         themeRow.addView(cyberChip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(8) })
         root.addView(themeRow, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
-        // Section 4: Music Playlist
+        val islandCard = cardContainer()
+        val sigRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        val sigEdit = EditText(this).apply {
+            hint = "Chữ ký trên đảo (VD: DEV ĐẠT)"
+            setText(Prefs.getSignature(this@MainActivity))
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6B768A"))
+            textSize = 13f
+            setSingleLine(true)
+        }
+        val sigSave = TextView(this).apply {
+            text = "Lưu"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#00E5A0"))
+            background = cardBg("#102922", 10, "#00E5A0", 1)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setOnClickListener {
+                Prefs.setSignature(this@MainActivity, sigEdit.text.toString())
+                notifyIslandRefresh()
+                Toast.makeText(this@MainActivity, "Đã cập nhật chữ ký", Toast.LENGTH_SHORT).show()
+            }
+        }
+        sigRow.addView(sigEdit, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        sigRow.addView(sigSave)
+        islandCard.addView(sigRow)
+        islandCard.addView(divider())
+        islandCard.addView(switchRow(
+            "Tự làm mờ sau 5 giây (Auto-Fade)",
+            "Giảm độ mờ khi không chạm để đỡ che game",
+            Prefs.isAutoFade(this)
+        ) { checked ->
+            Prefs.setAutoFade(this, checked)
+            notifyIslandRefresh()
+        })
+        islandCard.addView(sliderRow(
+            "Độ rõ khi mờ",
+            min = 20,
+            max = 100,
+            current = Prefs.getFadeOpacity(this),
+            unit = "%"
+        ) { v ->
+            Prefs.setFadeOpacity(this, v)
+            notifyIslandRefresh()
+        })
+        islandCard.addView(divider())
+        islandCard.addView(switchRow(
+            "Tự hít cạnh màn hình (Edge Snap)",
+            "Thả tay sẽ tự hít gọn vào mép trái/phải hoặc tai thỏ",
+            Prefs.isEdgeSnap(this)
+        ) { checked -> Prefs.setEdgeSnap(this, checked) })
+        root.addView(islandCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+
+        // 7. Music Playlist
         val musicHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         musicHeader.addView(
-            sectionTitle("DANH SÁCH NHẠC").apply { setPadding(0, 0, 0, 0) },
+            sectionTitle("DANH SÁCH NHẠC MÁY").apply { setPadding(0, 0, 0, 0) },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
         )
         val addMusicBtn = TextView(this).apply {
@@ -214,17 +394,10 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { audioPicker.launch(arrayOf("audio/*")) }
         }
         musicHeader.addView(addMusicBtn)
-        root.addView(musicHeader, lp(MATCH_PARENT, WRAP_CONTENT, top = 22))
+        root.addView(musicHeader, lp(MATCH_PARENT, WRAP_CONTENT, top = 20))
 
         trackContainer = cardContainer()
         root.addView(trackContainer, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
-
-        root.addView(TextView(this).apply {
-            text = "Mẹo: Chạm vào đảo nổi để bung menu, giữ và kéo để di chuyển. Nếu chưa thêm file nhạc, nút nhạc sẽ điều khiển Spotify / YouTube Music bên ngoài."
-            textSize = 12f
-            setTextColor(Color.parseColor("#6B768A"))
-            setLineSpacing(dp(3).toFloat(), 1f)
-        }, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
 
         return scroll
     }
@@ -262,11 +435,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun updatePermissionBadges() {
         setBadge(permOverlayBadge, Settings.canDrawOverlays(this))
+        setBadge(permAccessBadge, TurboAccessibilityService.isConnected)
+        setBadge(permNotifListenBadge, IslandNotificationListener.isConnected)
         val notifOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         setBadge(permNotifBadge, notifOk)
+        setBadge(permWriteBadge, Settings.System.canWrite(this))
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         setBadge(permDndBadge, nm.isNotificationPolicyAccessGranted)
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        setBadge(permBatteryBadge, pm.isIgnoringBatteryOptimizations(packageName))
     }
 
     private fun setBadge(view: TextView, granted: Boolean) {
@@ -282,10 +460,60 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateThemeChips() {
         val isCyber = Prefs.getTheme(this) == Prefs.THEME_CYBER
-        iosChip.background = cardBg(if (!isCyber) "#1B2332" else "#121620", 14, if (!isCyber) "#FFFFFF" else "#232B3A", 1)
-        iosChip.setTextColor(if (!isCyber) Color.WHITE else Color.parseColor("#7D889B"))
-        cyberChip.background = cardBg(if (isCyber) "#0F2620" else "#121620", 14, if (isCyber) "#00E5A0" else "#232B3A", 1)
-        cyberChip.setTextColor(if (isCyber) Color.parseColor("#00E5A0") else Color.parseColor("#7D889B"))
+        styleSelectChip(iosChip, !isCyber, "#FFFFFF")
+        styleSelectChip(cyberChip, isCyber, "#00E5A0")
+    }
+
+    private fun updateAutoClickModeChips() {
+        val multi = Prefs.getAutoClickMode(this) == Prefs.AC_MODE_MULTI
+        styleSelectChip(acSingleChip, !multi, "#00E5A0")
+        styleSelectChip(acMultiChip, multi, "#00E5A0")
+    }
+
+    private fun renderCrosshairSelectors() {
+        chStyleRow.removeAllViews()
+        val curStyle = Prefs.getCrosshairStyle(this)
+        val labels = listOf("Chữ thập", "Chấm", "Vòng", "Pro")
+        labels.forEachIndexed { idx, label ->
+            val chip = chipBtn(label) {
+                Prefs.setCrosshairStyle(this, idx)
+                renderCrosshairSelectors()
+                notifyIslandRefresh()
+            }
+            styleSelectChip(chip, idx == curStyle, "#00E5A0")
+            chStyleRow.addView(chip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                if (idx < labels.lastIndex) marginEnd = dp(6)
+            })
+        }
+
+        chColorRow.removeAllViews()
+        chColorRow.addView(TextView(this).apply {
+            text = "Màu tâm:"
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, 0, dp(10), 0)
+        })
+        val curColor = Prefs.getCrosshairColorIdx(this)
+        Prefs.CROSSHAIR_COLORS.forEachIndexed { idx, colorInt ->
+            val dot = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(colorInt)
+                    if (idx == curColor) setStroke(dp(3), Color.WHITE)
+                }
+                setOnClickListener {
+                    Prefs.setCrosshairColorIdx(this@MainActivity, idx)
+                    renderCrosshairSelectors()
+                    notifyIslandRefresh()
+                }
+            }
+            chColorRow.addView(dot, LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(10) })
+        }
+    }
+
+    private fun styleSelectChip(v: TextView, active: Boolean, accentHex: String) {
+        v.background = cardBg(if (active) "#162624" else "#121620", 12, if (active) accentHex else "#232B3A", 1)
+        v.setTextColor(if (active) Color.parseColor(accentHex) else Color.parseColor("#7D889B"))
     }
 
     private fun renderGameSlots() {
@@ -307,7 +535,6 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER
                 setPadding(0, dp(8), 0, 0)
             }
-
             val appInfo = pkg?.let { runCatching { packageManager.getApplicationInfo(it, 0) }.getOrNull() }
             if (appInfo != null) {
                 iconView.setImageDrawable(packageManager.getApplicationIcon(appInfo))
@@ -319,10 +546,8 @@ class MainActivity : AppCompatActivity() {
                 labelView.text = "Game ${slot + 1}"
                 labelView.setTextColor(Color.parseColor("#6B768A"))
             }
-
-            card.addView(iconView, LinearLayout.LayoutParams(dp(40), dp(40)))
+            card.addView(iconView, LinearLayout.LayoutParams(dp(38), dp(38)))
             card.addView(labelView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-
             slotsRow.addView(card, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
                 if (slot < 2) marginEnd = dp(10)
             })
@@ -330,11 +555,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openAppPicker(slot: Int) {
-        val loading = AlertDialog.Builder(this)
-            .setTitle("Đang tải danh sách app...")
-            .setCancelable(true)
-            .show()
-
+        val loading = AlertDialog.Builder(this).setTitle("Đang tải danh sách app...").setCancelable(true).show()
         Thread {
             val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val apps = packageManager.queryIntentActivities(intent, 0)
@@ -402,7 +623,6 @@ class MainActivity : AppCompatActivity() {
                         listContainer.addView(row)
                     }
                 }
-
                 populate("")
                 search.doAfterTextChanged { populate(it?.toString().orEmpty()) }
                 dialog.show()
@@ -415,7 +635,7 @@ class MainActivity : AppCompatActivity() {
         val tracks = Prefs.getTracks(this)
         if (tracks.isEmpty()) {
             trackContainer.addView(TextView(this).apply {
-                text = "Chưa có bài nhạc nào. Bấm '+ Thêm nhạc' để chọn file .mp3/.m4a trong máy."
+                text = "Chưa thêm nhạc máy. Tool sẽ tự động điều khiển Spotify / YouTube Music bên ngoài."
                 textSize = 12f
                 setTextColor(Color.parseColor("#6B768A"))
                 setPadding(dp(4), dp(6), dp(4), dp(6))
@@ -468,17 +688,79 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun switchRow(title: String, sub: String, checked: Boolean, onToggle: (Boolean) -> Unit): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(9), dp(2), dp(9))
+        }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(TextView(this).apply {
+            text = title
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+        })
+        col.addView(TextView(this).apply {
+            text = sub
+            textSize = 11f
+            setTextColor(Color.parseColor("#6B768A"))
+        })
+        val sw = Switch(this).apply {
+            isChecked = checked
+            setOnCheckedChangeListener { _, isChecked -> onToggle(isChecked) }
+        }
+        row.addView(col, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        row.addView(sw)
+        return row
+    }
+
+    private fun sliderRow(label: String, min: Int, max: Int, current: Int, unit: String, onChanged: (Int) -> Unit): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val valTv = TextView(this).apply {
+            text = "$current $unit"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#00E5A0"))
+        }
+        top.addView(TextView(this).apply {
+            text = label
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#CBD5E1"))
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        top.addView(valTv)
+        val seek = SeekBar(this).apply {
+            this.max = max - min
+            progress = (current - min).coerceIn(0, max - min)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = p + min
+                    valTv.text = "$v $unit"
+                    if (fromUser) onChanged(v)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        box.addView(top)
+        box.addView(seek)
+        return box
+    }
+
     private fun addPermRow(parent: LinearLayout, title: String, sub: String, onClick: () -> Unit): TextView {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(10), dp(2), dp(10))
+            setPadding(dp(2), dp(9), dp(2), dp(9))
             setOnClickListener { onClick() }
         }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(TextView(this).apply {
             text = title
-            textSize = 14f
+            textSize = 13.5f
             setTextColor(Color.WHITE)
         })
         col.addView(TextView(this).apply {
@@ -497,19 +779,28 @@ class MainActivity : AppCompatActivity() {
         return badge
     }
 
+    private fun chipBtn(label: String, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 12.5f
+        setTypeface(null, Typeface.BOLD)
+        gravity = Gravity.CENTER
+        setPadding(dp(10), dp(11), dp(10), dp(11))
+        setOnClickListener { onClick() }
+    }
+
     private fun sectionTitle(text: String) = TextView(this).apply {
         this.text = text
         textSize = 11f
         letterSpacing = 0.08f
         setTypeface(null, Typeface.BOLD)
         setTextColor(Color.parseColor("#6B768A"))
-        setPadding(dp(4), dp(22), 0, 0)
+        setPadding(dp(4), dp(20), 0, 0)
     }
 
     private fun cardContainer() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         background = cardBg("#141821", 16, "#222A38", 1)
-        setPadding(dp(14), dp(6), dp(14), dp(6))
+        setPadding(dp(14), dp(5), dp(14), dp(5))
     }
 
     private fun divider() = View(this).apply {
