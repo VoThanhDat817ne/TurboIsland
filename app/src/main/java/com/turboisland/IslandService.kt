@@ -273,7 +273,7 @@ class IslandService : Service() {
         )
         val notif = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_app_logo)
-            .setContentTitle("TurboIsland v3 đang chạy")
+            .setContentTitle("TurboIsland v4 đang chạy")
             .setContentText("Chạm để mở cài đặt, Mod Skin hoặc tắt thanh nổi")
             .setOngoing(true)
             .setContentIntent(openIntent)

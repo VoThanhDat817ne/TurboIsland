@@ -11,8 +11,8 @@ android {
         applicationId = "com.turboisland"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "3.2"
+        versionCode = 6
+        versionName = "4.0"
     }
 
     buildFeatures {
@@ -43,4 +43,5 @@ dependencies {
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("com.github.luben:zstd-jni:1.5.5-11@aar")
 }

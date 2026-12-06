@@ -75,6 +75,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var modShizukuBtn: TextView
     private lateinit var modSafBtn: TextView
     private lateinit var modProgressBanner: TextView
+    private lateinit var subAutoBtn: TextView
+    private lateinit var subInstalledBtn: TextView
+    private lateinit var subZipBtn: TextView
+    private lateinit var subAutoView: LinearLayout
+    private lateinit var subInstalledView: LinearLayout
+    private lateinit var subZipView: LinearLayout
+    private var currentModSubTab = 0
+
+    // Auto-Mod local catalog views
+    private lateinit var autoCatalogSummary: TextView
+    private lateinit var autoHeroSearch: EditText
+    private lateinit var autoHeroContainer: LinearLayout
+    private lateinit var autoScopeDefaultChip: TextView
+    private lateinit var autoScopeAllChip: TextView
+    private var autoModAllSkins = false
+    private var localCatalog: LocalCatalogResult? = null
+
     private lateinit var installedModsContainer: LinearLayout
     private lateinit var onlineCatalogContainer: LinearLayout
     private lateinit var catalogUrlInput: EditText
@@ -208,13 +225,13 @@ class MainActivity : AppCompatActivity() {
         }
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(TextView(this).apply {
-            text = "TurboIsland v3.2"
+            text = "TurboIsland v4.0"
             textSize = 23f
             setTextColor(Color.WHITE)
             setTypeface(null, Typeface.BOLD)
         })
         titleCol.addView(TextView(this).apply {
-            text = "Game Turbo • Auto Click • Mod Skin LQ"
+            text = "Game Turbo • Auto-Mod Skin LQ • Dynamic Island"
             textSize = 11.5f
             setTextColor(Color.parseColor("#7D889B"))
         })
@@ -556,7 +573,7 @@ class MainActivity : AppCompatActivity() {
         parent.addView(trackContainer, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
     }
 
-    // ==================== TAB 2: MOD SKIN LIÊN QUÂN ====================
+    // ==================== TAB 2: MOD SKIN LIÊN QUÂN (v4.0 AUTO-MOD) ====================
     private fun buildModTabContent(parent: LinearLayout) {
         modProgressBanner = TextView(this).apply {
             textSize = 12.5f
@@ -566,43 +583,328 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(14), dp(12), dp(14), dp(12))
             visibility = View.GONE
         }
-        parent.addView(modProgressBanner, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
+        parent.addView(modProgressBanner, lp(MATCH_PARENT, WRAP_CONTENT, top = 12))
 
-        // 1. Storage Access Card (Shizuku + SAF)
-        parent.addView(sectionTitle("KẾT NỐI THƯ MỤC GAME (SHIZUKU & SAF)"))
+        // Compact Connection Bar (Shizuku + SAF)
         val accessCard = cardContainer()
         modAccessStatusText = TextView(this).apply {
-            textSize = 12.5f
+            textSize = 12f
             setTextColor(Color.WHITE)
-            setPadding(dp(2), dp(10), dp(2), dp(8))
+            setPadding(dp(2), dp(8), dp(2), dp(6))
             setLineSpacing(dp(3).toFloat(), 1f)
         }
         accessCard.addView(modAccessStatusText)
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(4), 0, dp(8))
+            setPadding(0, dp(2), 0, dp(8))
         }
-        modShizukuBtn = chipBtn("Kết nối Shizuku") {
+        modShizukuBtn = chipBtn("Shizuku") {
             if (!ModSkinManager.isShizukuRunning(this)) {
-                Toast.makeText(this, "Chưa nhận tín hiệu Shizuku — hãy mở Shizuku kiểm tra dịch vụ đang chạy", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Chưa nhận tín hiệu Shizuku — hãy mở app Shizuku kiểm tra", Toast.LENGTH_LONG).show()
             } else {
                 val ok = ModSkinManager.requestShizukuPermission(this, REQ_SHIZUKU)
-                if (ok) {
-                    Toast.makeText(this, "Shizuku đã sẵn sàng!", Toast.LENGTH_SHORT).show()
-                }
+                if (ok) Toast.makeText(this, "Shizuku đã sẵn sàng!", Toast.LENGTH_SHORT).show()
                 updateModAccessStatus()
             }
         }
-        modSafBtn = chipBtn("Cấp quyền SAF") {
-            openSafForAov()
-        }
+        modSafBtn = chipBtn("SAF Dự phòng") { openSafForAov() }
         btnRow.addView(modShizukuBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
         btnRow.addView(modSafBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
         accessCard.addView(btnRow)
-        parent.addView(accessCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+        parent.addView(accessCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 12))
 
-        // 2. Installed Mods & 1-Tap Restore
+        // 3 Clean Sub-tabs: Auto-Mod | Đang cài | ZIP & Kho
+        val subRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = cardBg("#10141D", 12, "#222A38", 1)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        subAutoBtn = subTabChip("Auto-Mod") { switchModSubTab(0) }
+        subInstalledBtn = subTabChip("Đang cài") { switchModSubTab(1) }
+        subZipBtn = subTabChip("ZIP & Kho") { switchModSubTab(2) }
+        subRow.addView(subAutoBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(3) })
+        subRow.addView(subInstalledBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(3) })
+        subRow.addView(subZipBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        parent.addView(subRow, lp(MATCH_PARENT, WRAP_CONTENT, top = 12))
+
+        subAutoView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        subInstalledView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        subZipView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+
+        buildAutoModSubTab(subAutoView)
+        buildInstalledSubTab(subInstalledView)
+        buildZipAndOnlineSubTab(subZipView)
+
+        parent.addView(subAutoView, lp(MATCH_PARENT, WRAP_CONTENT, top = 4))
+        parent.addView(subInstalledView, lp(MATCH_PARENT, WRAP_CONTENT, top = 4))
+        parent.addView(subZipView, lp(MATCH_PARENT, WRAP_CONTENT, top = 4))
+
+        switchModSubTab(0)
+    }
+
+    private fun switchModSubTab(index: Int) {
+        currentModSubTab = index
+        subAutoView.visibility = if (index == 0) View.VISIBLE else View.GONE
+        subInstalledView.visibility = if (index == 1) View.VISIBLE else View.GONE
+        subZipView.visibility = if (index == 2) View.VISIBLE else View.GONE
+
+        listOf(subAutoBtn, subInstalledBtn, subZipBtn).forEachIndexed { idx, btn ->
+            val active = idx == index
+            btn.background = if (active) cardBg("#162B24", 9, "#00E5A0", 1) else null
+            btn.setTextColor(Color.parseColor(if (active) "#00E5A0" else "#8A96A8"))
+        }
+        if (index == 1) renderInstalledMods()
+    }
+
+    private fun buildAutoModSubTab(parent: LinearLayout) {
+        parent.addView(sectionTitle("AUTO-MOD TRỰC TIẾP TỪ TÀI NGUYÊN GAME"))
+        val card = cardContainer()
+
+        autoCatalogSummary = TextView(this).apply {
+            text = "Quét thẳng danh sách tướng & toàn bộ skin từ file heroSkin.bytes trong máy — không cần tải file ZIP lẻ."
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(2), dp(8), dp(2), dp(8))
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        card.addView(autoCatalogSummary)
+
+        val scanBtn = TextView(this).apply {
+            text = "⚡ QUÉT TOÀN BỘ TƯỚNG & SKIN TRONG MÁY"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#06130E"))
+            background = cardBg("#00E5A0", 12, "#00E5A0", 0)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setOnClickListener { startScanLocalCatalog() }
+        }
+        card.addView(scanBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+
+        val scopeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        autoScopeDefaultChip = chipBtn("Đè Skin Mặc định") {
+            autoModAllSkins = false
+            updateAutoScopeChips()
+        }
+        autoScopeAllChip = chipBtn("Đè Tất cả ô Skin") {
+            autoModAllSkins = true
+            updateAutoScopeChips()
+        }
+        scopeRow.addView(autoScopeDefaultChip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        scopeRow.addView(autoScopeAllChip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+        card.addView(scopeRow)
+        updateAutoScopeChips()
+
+        autoHeroSearch = EditText(this).apply {
+            hint = "Tìm tên tướng (VD: Tulen, Nakroth, Lauriel, Violet...)"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6B768A"))
+            textSize = 13f
+            setSingleLine(true)
+            visibility = View.GONE
+            doAfterTextChanged { renderLocalHeroes() }
+        }
+        card.addView(autoHeroSearch)
+
+        autoHeroContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        card.addView(autoHeroContainer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+        parent.addView(card, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+
+        parent.addView(TextView(this).apply {
+            text = "Mẹo: Đóng hẳn Liên Quân trước khi Mod. Trong game nhớ chọn đúng ô Mặc định (hoặc ô bất kỳ nếu bật Đè Tất cả) rồi vào Đấu tập test trước trên acc phụ."
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#6B768A"))
+            setPadding(dp(4), dp(10), dp(4), 0)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        })
+    }
+
+    private fun updateAutoScopeChips() {
+        styleSelectChip(autoScopeDefaultChip, !autoModAllSkins, "#00E5A0")
+        styleSelectChip(autoScopeAllChip, autoModAllSkins, "#00E5A0")
+    }
+
+    private fun startScanLocalCatalog() {
+        if (isModBusy) return
+        isModBusy = true
+        modProgressBanner.visibility = View.VISIBLE
+        modProgressBanner.setTextColor(Color.parseColor("#00E5A0"))
+        modProgressBanner.text = "Đang quét thư mục Liên Quân..."
+
+        Thread {
+            val res = AutoModEngine.scanLocalCatalog(this) { msg ->
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) modProgressBanner.text = msg
+                }
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                isModBusy = false
+                res.onSuccess { cat ->
+                    localCatalog = cat
+                    modProgressBanner.visibility = View.GONE
+                    val langNote = if (cat.hasLangMap) "Tiếng Việt đầy đủ" else "Tên ID dự phòng"
+                    autoCatalogSummary.text = "Bản ${cat.gameVersion} • ${cat.heroes.size} tướng • ${cat.totalSkins} trang phục ($langNote)"
+                    autoCatalogSummary.setTextColor(Color.parseColor("#00E5A0"))
+                    autoHeroSearch.visibility = View.VISIBLE
+                    renderLocalHeroes()
+                }.onFailure { err ->
+                    modProgressBanner.setTextColor(Color.parseColor("#FF4D6A"))
+                    modProgressBanner.text = "Lỗi quét: ${err.message}"
+                }
+            }
+        }.start()
+    }
+
+    private fun renderLocalHeroes() {
+        autoHeroContainer.removeAllViews()
+        val cat = localCatalog ?: return
+        val q = autoHeroSearch.text?.toString()?.trim()?.lowercase().orEmpty()
+        val filtered = cat.heroes.filter { h ->
+            q.isEmpty() ||
+                h.heroName.lowercase().contains(q) ||
+                h.heroId.toString() == q ||
+                h.skins.any { it.skinName.lowercase().contains(q) }
+        }
+
+        if (filtered.isEmpty()) {
+            autoHeroContainer.addView(TextView(this).apply {
+                text = "Không thấy tướng hoặc skin nào khớp '$q'."
+                textSize = 12f
+                setTextColor(Color.parseColor("#6B768A"))
+                setPadding(dp(2), dp(8), dp(2), dp(8))
+            })
+            return
+        }
+
+        val activeHeroIds = Prefs.getInstalledMods(this).map { it.autoHeroId }.toSet()
+        val displayList = if (q.isEmpty()) filtered.take(60) else filtered
+
+        displayList.forEachIndexed { idx, hero ->
+            if (idx > 0) autoHeroContainer.addView(divider())
+            val isModded = hero.heroId in activeHeroIds
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(2), dp(10), dp(2), dp(10))
+                setOnClickListener { openHeroSkinPicker(hero) }
+            }
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(TextView(this).apply {
+                text = if (isModded) "${hero.heroName}  • Đang Mod" else hero.heroName
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (isModded) Color.parseColor("#00E5A0") else Color.WHITE)
+            })
+            col.addView(TextView(this).apply {
+                text = "ID ${hero.heroId} • ${hero.skins.count { it.skinIdx > 0 }} trang phục có sẵn"
+                textSize = 11f
+                setTextColor(Color.parseColor("#7D889B"))
+            })
+            val pickBtn = TextView(this).apply {
+                text = "Chọn Skin ▸"
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#00E5A0"))
+                background = cardBg("#102922", 10, "#1A4D3E", 1)
+                setPadding(dp(10), dp(7), dp(10), dp(7))
+            }
+            row.addView(col, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+            row.addView(pickBtn)
+            autoHeroContainer.addView(row)
+        }
+
+        if (q.isEmpty() && filtered.size > 60) {
+            autoHeroContainer.addView(TextView(this).apply {
+                text = "Đang hiện 60/${filtered.size} tướng. Gõ tên tướng vào ô tìm kiếm phía trên để lọc nhanh."
+                textSize = 11f
+                setTextColor(Color.parseColor("#6B768A"))
+                setPadding(dp(2), dp(10), dp(2), dp(8))
+            })
+        }
+    }
+
+    private fun openHeroSkinPicker(hero: LocalHeroEntry) {
+        val skins = hero.skins.filter { it.skinIdx > 0 }
+        if (skins.isEmpty()) {
+            Toast.makeText(this, "Tướng này chưa có trang phục phụ", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(8))
+        }
+        val search = EditText(this).apply {
+            hint = "Tìm skin của ${hero.heroName}..."
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#7D889B"))
+            setSingleLine(true)
+        }
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply { addView(listBox) }
+        box.addView(search)
+        box.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, dp(360)).apply { topMargin = dp(8) })
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("${hero.heroName} (${skins.size} skin)")
+            .setView(box)
+            .setNegativeButton("Đóng", null)
+            .create()
+
+        fun populate(filter: String) {
+            listBox.removeAllViews()
+            val q = filter.trim().lowercase()
+            skins.filter { q.isEmpty() || it.skinName.lowercase().contains(q) || it.skinIdx.toString() == q }
+                .forEachIndexed { idx, skin ->
+                    if (idx > 0) listBox.addView(divider())
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(4), dp(11), dp(4), dp(11))
+                        setOnClickListener {
+                            dialog.dismiss()
+                            val srcIdx = if (autoModAllSkins) -1 else 0
+                            runModTask("Đang Auto-Mod ${hero.heroName} → ${skin.skinName}...") { update ->
+                                AutoModEngine.applyAutoMod(this@MainActivity, hero, skin, srcIdx, update)
+                            }
+                        }
+                    }
+                    val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                    col.addView(TextView(this).apply {
+                        text = skin.skinName
+                        textSize = 13.5f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.WHITE)
+                    })
+                    col.addView(TextView(this).apply {
+                        text = "Bậc #${skin.skinIdx} • ID ${skin.skinFullId}"
+                        textSize = 11f
+                        setTextColor(Color.parseColor("#7D889B"))
+                    })
+                    val modNow = TextView(this).apply {
+                        text = "Mod"
+                        textSize = 12f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#06130E"))
+                        background = cardBg("#00E5A0", 9, "#00E5A0", 0)
+                        setPadding(dp(12), dp(6), dp(12), dp(6))
+                    }
+                    row.addView(col, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+                    row.addView(modNow)
+                    listBox.addView(row)
+                }
+        }
+        populate("")
+        search.doAfterTextChanged { populate(it?.toString().orEmpty()) }
+        dialog.show()
+    }
+
+    private fun buildInstalledSubTab(parent: LinearLayout) {
         val instHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -621,16 +923,17 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { confirmUninstallAll() }
         }
         instHeader.addView(restoreAllBtn)
-        parent.addView(instHeader, lp(MATCH_PARENT, WRAP_CONTENT, top = 20))
+        parent.addView(instHeader, lp(MATCH_PARENT, WRAP_CONTENT, top = 16))
 
         installedModsContainer = cardContainer()
         parent.addView(installedModsContainer, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+    }
 
-        // 3. Install Local ZIP Mod
-        parent.addView(sectionTitle("CÀI MOD TỪ FILE .ZIP TRÊN MÁY"))
+    private fun buildZipAndOnlineSubTab(parent: LinearLayout) {
+        parent.addView(sectionTitle("CÀI MOD TỪ FILE .ZIP (TỰ KHỚP PHIÊN BẢN)"))
         val localCard = cardContainer()
         localCard.addView(TextView(this).apply {
-            text = "Chọn gói .zip mod skin đúng phiên bản Liên Quân. Tool tự động sao lưu file gốc trước khi chép đè."
+            text = "Tự động đổi thư mục phiên bản cũ trong file ZIP (VD: 1.57.1) khớp sang bản Liên Quân đang chạy trên máy và bỏ qua version.txt cũ."
             textSize = 11.5f
             setTextColor(Color.parseColor("#8A96A8"))
             setPadding(dp(2), dp(8), dp(2), dp(8))
@@ -649,12 +952,9 @@ class MainActivity : AppCompatActivity() {
                 modZipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
             }
         }
-        localCard.addView(pickZipBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-            bottomMargin = dp(8)
-        })
+        localCard.addView(pickZipBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
         parent.addView(localCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
-        // 4. Online Skin Catalog (JSON)
         parent.addView(sectionTitle("KHO SKIN ONLINE (TỪ LINK JSON)"))
         val onlineCard = cardContainer()
         catalogUrlInput = EditText(this).apply {
@@ -679,14 +979,9 @@ class MainActivity : AppCompatActivity() {
             }
             Prefs.setModCatalogUrl(this, url)
             loadOnlineCatalog(url)
-        }.apply {
-            styleSelectChip(this, true, "#00E5A0")
-        }
-        val sampleBtn = chipBtn("📋 Copy mẫu JSON") {
-            copySampleJson()
-        }.apply {
-            styleSelectChip(this, false, "#00E5A0")
-        }
+        }.apply { styleSelectChip(this, true, "#00E5A0") }
+        val sampleBtn = chipBtn("📋 Copy mẫu JSON") { copySampleJson() }
+            .apply { styleSelectChip(this, false, "#00E5A0") }
         onlineActions.addView(fetchBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.3f).apply { marginEnd = dp(6) })
         onlineActions.addView(sampleBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         onlineCard.addView(onlineActions)
@@ -703,37 +998,34 @@ class MainActivity : AppCompatActivity() {
         onlineCard.addView(catalogSearchInput)
 
         onlineCatalogContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        onlineCard.addView(onlineCatalogContainer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
-            topMargin = dp(4)
-        })
+        onlineCard.addView(onlineCatalogContainer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
         parent.addView(onlineCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+    }
 
-        parent.addView(TextView(this).apply {
-            text = "Lưu ý an toàn: Chỉ nên test skin trên tài khoản phụ, đóng hẳn game Liên Quân trước khi cài hoặc gỡ mod để game nhận tài nguyên chuẩn."
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#6B768A"))
-            setPadding(dp(4), dp(12), dp(4), 0)
-            setLineSpacing(dp(2).toFloat(), 1f)
-        })
+    private fun subTabChip(label: String, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 12f
+        setTypeface(null, Typeface.BOLD)
+        gravity = Gravity.CENTER
+        setPadding(dp(6), dp(9), dp(6), dp(9))
+        setOnClickListener { onClick() }
     }
 
     private fun updateModAccessStatus() {
         val aovInstalled = ModSkinManager.isAovInstalled(this)
         val mode = ModSkinManager.detectAccessMode(this)
         val shizukuRunning = ModSkinManager.isShizukuRunning(this)
+        val modCount = Prefs.getInstalledMods(this).size
+        subInstalledBtn.text = if (modCount > 0) "Đang cài ($modCount)" else "Đang cài"
 
-        val gameLine = if (aovInstalled) {
-            "• Game Liên Quân: Đã cài đặt (com.garena.game.kgvn)"
-        } else {
-            "• Game Liên Quân: Chưa thấy trên máy"
-        }
+        val gameLine = if (aovInstalled) "• Liên Quân: Đã cài đặt" else "• Liên Quân: Chưa thấy trên máy"
         val modeLine = when (mode) {
-            ModSkinManager.AccessMode.SHIZUKU -> "• Quyền truy cập: Shizuku (Ưu tiên • Chạy mượt Android 13–15)"
-            ModSkinManager.AccessMode.SAF -> "• Quyền truy cập: SAF (Đã cấp thư mục Android/data)"
+            ModSkinManager.AccessMode.SHIZUKU -> "• Shizuku: Đã kết nối sẵn sàng"
+            ModSkinManager.AccessMode.SAF -> "• SAF: Đã cấp quyền Android/data"
             ModSkinManager.AccessMode.NONE -> if (shizukuRunning) {
-                "• Quyền truy cập: Shizuku đang chạy — bấm 'Kết nối Shizuku'"
+                "• Shizuku đang chạy — bấm 'Shizuku' để cấp"
             } else {
-                "• Quyền truy cập: Chưa cấp (Bật Shizuku hoặc chọn SAF)"
+                "• Chưa kết nối (Bật Shizuku hoặc chọn SAF)"
             }
         }
         modAccessStatusText.text = "$gameLine\n$modeLine"
@@ -981,7 +1273,9 @@ class MainActivity : AppCompatActivity() {
                 isModBusy = false
                 res.onSuccess {
                     modProgressBanner.visibility = View.GONE
+                    updateModAccessStatus()
                     renderInstalledMods()
+                    renderLocalHeroes()
                     notifyIslandRefresh()
                     Toast.makeText(this, "Hoàn tất thành công!", Toast.LENGTH_SHORT).show()
                 }.onFailure { err ->

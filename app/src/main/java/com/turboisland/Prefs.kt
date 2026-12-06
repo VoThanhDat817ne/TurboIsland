@@ -27,7 +27,10 @@ data class InstalledModRecord(
     val name: String,
     val source: String,
     val installedAt: Long,
-    val files: List<ModFileEntry>
+    val files: List<ModFileEntry>,
+    val autoHeroId: Int = 0,
+    val autoTargetSkinIdx: Int = 0,
+    val autoSourceSkinIdx: Int = 0
 )
 
 object IslandBus {
@@ -214,7 +217,10 @@ object Prefs {
                         name = obj.getString("name"),
                         source = obj.optString("source", "ZIP"),
                         installedAt = obj.optLong("installedAt", 0L),
-                        files = files
+                        files = files,
+                        autoHeroId = obj.optInt("autoHeroId", 0),
+                        autoTargetSkinIdx = obj.optInt("autoTargetSkinIdx", 0),
+                        autoSourceSkinIdx = obj.optInt("autoSourceSkinIdx", 0)
                     )
                 )
             }
@@ -237,6 +243,9 @@ object Prefs {
                     .put("source", mod.source)
                     .put("installedAt", mod.installedAt)
                     .put("files", fArr)
+                    .put("autoHeroId", mod.autoHeroId)
+                    .put("autoTargetSkinIdx", mod.autoTargetSkinIdx)
+                    .put("autoSourceSkinIdx", mod.autoSourceSkinIdx)
             )
         }
         sp(ctx).edit().putString("installed_mods", arr.toString()).apply()
